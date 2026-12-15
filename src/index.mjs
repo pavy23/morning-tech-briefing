@@ -7,7 +7,7 @@ import { sendEmail } from "./send-email.mjs";
 import { isJudgeEnabled, runShadowJudgments, formatShadowReport } from "./judge.mjs";
 import { selectItems, formatSelection } from "./select.mjs";
 import { loadHistory, appendHistory, previousHeadlines, recentHeadlines, todayKst } from "./history.mjs";
-import { isScheduledRun, alreadySent, scheduleDelay } from "./schedule.mjs";
+import { isScheduledRun, alreadySent, scheduleDelay, minutesUntilSendAt } from "./schedule.mjs";
 import {
   recordUsage, loadLedger, appendLedger, buildRunRecord, costOverview,
   formatCostLine, formatCostSummary, isOverBudget,
@@ -28,6 +28,11 @@ const OUT_DIR = process.env.OUT_DIR || "out";
 // Jev 선별 모드. 기본 켜짐: 재탕·같은 날 중복을 실제로 빼고 과수집한 후보로 채운다.
 // "0" / "off" / "shadow" 로 두면 판정만 기록하고 메일은 수집 결과 그대로 보낸다.
 const JEV_SELECT = !/^(0|false|off|shadow)$/i.test((process.env.JEV_SELECT || "1").trim());
+// 발송 시각(KST). 워크플로가 gate 작업과 같은 값(Variables의 SEND_AT, 기본 07:50)을 넘긴다
+const SEND_AT = process.env.SEND_AT || "07:50";
+// 예약 실행이 발송 시각보다 이 분 수를 넘게 일찍 발송 단계에 오면 보내지 않는다. gate가 발송 시각까지 기다렸다 넘기므로
+// 정상이면 늘 발송 시각 뒤에 온다. 여유는 러너 사이 시계 오차 대비
+const EARLY_TOLERANCE_MIN = 5;
 
 // 일시 실패용 재시도 래퍼.
 // 주의: fetchNews는 내부에 자체 재시도(백오프+모델 폴백)가 있으므로 여기서 감싸지 않는다
@@ -77,6 +82,16 @@ async function main() {
     : null;
   if (delay) console.log(`[schedule] ${delay.text}`);
   else if (process.env.AS_SCHEDULED === "1") console.log("[schedule] 외부 예약 서비스 호출(as_scheduled)로 시작");
+  // gate가 자정 직전에 "발송 시각이 지났다"고 넘긴 실행은 여기서 날짜가 바뀌어 다음 날 브리핑을 새벽에 보내게 된다
+  // (2026-12-15 23:59 KST에 시작한 실행이 12-16자를 00:01에 발송). 예약 실행은 발송 시각 전이면 보내지 않고,
+  // 그날 브리핑은 발송 시각 뒤에 오는 실행(외부 예약 호출이나 다음 예약)에 맡긴다.
+  if (isScheduledRun()) {
+    const left = minutesUntilSendAt(SEND_AT);
+    if (left !== null && left > EARLY_TOLERANCE_MIN) {
+      console.log(`[schedule] 발송 시각 ${SEND_AT} KST까지 ${left}분 남음 → 이번 예약 실행은 보내지 않습니다 (자정 직전에 gate를 지나 날짜가 바뀐 경우 등)`);
+      return;
+    }
+  }
   // 이력 캐시가 있는데 내려받지 못하면(워크플로가 STATE_RESTORE_FAILED=1을 넘김) 이력이 비어 보여 같은 날 또 보내게 된다.
   // 예약 실행은 건너뛰고 다음 예약이 다시 시도한다. 수동 실행은 진행하되, 이 실행의 이력·비용은 저장되지 않는다.
   if (process.env.STATE_RESTORE_FAILED === "1") {
