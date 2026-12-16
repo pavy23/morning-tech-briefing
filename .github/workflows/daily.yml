@@ -7,6 +7,7 @@ on:
     # 발송 시각(기본 07:50 KST)까지 기다렸다가 보낸다(아래 gate 작업). 정각은 부하가 몰려 23분. (KST = UTC+9)
     # 2026-12-01에는 지연이 12.5~14.5시간까지 커져 오후에야 시작했다. 그래서 정시 발송은 외부 예약 서비스가
     # 07:40 KST에 workflow_dispatch(as_scheduled=true)로 깨우는 쪽이 맡고, 아래 cron은 그 호출이 실패한 날의 백업이다.
+    # 12-10~12-15에는 14~21시간 늦어 오후~자정 무렵에 몰려서 시작했다.
     - cron: "23 15 * * *" # 00:23 KST
     - cron: "23 16 * * *" # 01:23 KST
     - cron: "23 17 * * *" # 02:23 KST
@@ -176,6 +177,8 @@ jobs:
           SKIP_EMAIL: ${{ inputs.skip_email == true && '1' || '' }}
           # 월 환산 API 비용이 이 금액(USD)을 넘으면 메일·로그에 경고 (기본 50)
           COST_ALERT_USD: ${{ vars.COST_ALERT_USD }}
+          # 발송 시각(KST, gate와 같은 값). 자정 직전에 gate를 지나 날짜가 바뀐 예약 실행이 새벽에 보내지 않게 한다
+          SEND_AT: ${{ vars.SEND_AT || '07:50' }}
           # 어느 예약(cron)으로 시작했는지 → 예정 대비 지연 시간 기록
           SCHEDULE_CRON: ${{ github.event.schedule }}
           # 외부 예약 서비스가 as_scheduled=true로 부른 실행 → 예약 실행처럼 "오늘 이미 보냈으면 건너뜀"

@@ -14,6 +14,19 @@ export function alreadySent(history, today) {
   return history.some((d) => d.date === today);
 }
 
+// 오늘(KST) 발송 시각(SEND_AT, "HH:MM")까지 남은 분. 지났으면 0 이하, 형식을 못 읽으면 null.
+// gate는 자기가 돈 날짜를 기준으로 발송 시각이 지났는지 본다. 그래서 자정 직전에 gate를 지난 실행은 발송 단계에서
+// 날짜가 바뀌어 다음 날 브리핑을 새벽에 보낼 수 있다(2026-12-15 23:59 KST에 시작한 실행이 12-16자를 00:01에 발송).
+// 예약 실행은 이 값이 양수(아직 발송 시각 전)면 보내지 않는다.
+export function minutesUntilSendAt(sendAt, now = new Date()) {
+  const m = String(sendAt ?? "").trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return null;
+  const KST_OFFSET_MS = 9 * 60 * 60 * 1000; // KST = UTC+9, 서머타임 없음
+  const k = new Date(now.getTime() + KST_OFFSET_MS);
+  const target = Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate(), Number(m[1]), Number(m[2])) - KST_OFFSET_MS;
+  return Math.round((target - now.getTime()) / 60000);
+}
+
 // 어느 예약에서 얼마나 늦게 시작했는지. SCHEDULE_CRON은 워크플로가 넘기는 github.event.schedule
 // ("분 시 * * *", UTC). 예정 시각을 모르면 null.
 export function scheduleDelay(cron, now = new Date()) {
