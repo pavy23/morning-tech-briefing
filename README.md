@@ -243,6 +243,8 @@ npm start
 The console prints the candidates, judgments and sent list, and the email goes out. `SKIP_EMAIL=1 npm start` runs everything without sending.
 If `.env` holds 1Password secret references (`op://…`) in place of the API keys, run it through the 1Password CLI: `op run --env-file=.env -- npm start`.
 
+After changing code, run `npm test` (= `bash scripts/check.sh`). It runs the syntax check and the tests (`test/`, `tools/drive-archive/`) in a few seconds, with no API keys. GitHub Actions runs the same checks on every PR (the `check` job), and a Claude Code cloud session has to pass them through a Stop hook before it can finish. The rules for Claude Code are in [`CLAUDE.md`](CLAUDE.md) and `.claude/settings.json`.
+
 ---
 
 ## 🔧 Customizing
@@ -550,7 +552,8 @@ Claude Code runs `git`, `gh secret set` and `gh workflow run` in order and compl
 morning-tech-briefing/
 ├── .github/workflows/
 │   ├── daily.yml                 # hourly crons 00:23–07:23 KST, the first to start waits until 07:50 and sends (gate), optional 1Password key loading, history and cost cache, judgment report artifact
-│   └── backtest.yml              # replays the last 90 days through the Jev judgments (manual)
+│   ├── backtest.yml              # replays the last 90 days through the Jev judgments (manual)
+│   └── check.yml                 # runs scripts/check.sh on every PR (no secrets)
 ├── briefing.config.json          # topics, categories, counts, colors (edit this to change topics)
 ├── src/
 │   ├── index.mjs                 # entry point: collect → judge → select → send → record history
@@ -567,9 +570,14 @@ morning-tech-briefing/
 │   ├── email-template.mjs        # HTML email
 │   └── send-email.mjs            # Resend delivery
 ├── scripts/
+│   ├── check.sh                  # checks that have to pass before a PR (shared by npm test, the Stop hook and CI)
 │   ├── extract-history.mjs       # pulls past sent headlines from Actions logs
 │   └── backtest.mjs              # replays judgments with a rolling history; writes summary and grading sheet
+├── test/                         # unit tests (scheduled-run decisions, email format)
 ├── tools/drive-archive/          # (optional) Apps Script (Code.gs) that archives received briefings to Google Drive, with tests
+├── CLAUDE.md                     # instructions for Claude Code (only operational facts the code doesn't show)
+├── .claude/settings.json         # deny rules for actions that can't be undone + the Stop hook
+├── .claude/hooks/on-stop.sh      # makes a cloud session pass scripts/check.sh before it finishes
 ├── .claude/skills/typesafe-ai/   # TypeSafe skill for Claude Code (not used at runtime)
 ├── package.json / package-lock.json
 ├── .env.example

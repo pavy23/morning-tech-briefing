@@ -240,6 +240,8 @@ npm start
 콘솔에 후보 목록·판정·발송 목록이 뜨고, 메일이 발송됩니다. `SKIP_EMAIL=1 npm start`로 발송 없이 확인할 수 있습니다.
 `.env`의 API 키 자리에 1Password 비밀 참조(`op://…`)를 넣었다면 1Password CLI로 `op run --env-file=.env -- npm start`처럼 실행합니다.
 
+코드를 고쳤다면 `npm test`(= `bash scripts/check.sh`)를 돌리세요. API 키 없이 몇 초 안에 문법 검사와 테스트(`test/`, `tools/drive-archive/`)를 돌립니다. PR마다 GitHub Actions(`check` 작업)가 같은 검사를 하고, Claude Code 클라우드 세션은 끝내기 전에 Stop 훅으로 이 검사를 통과해야 합니다. Claude Code용 규칙은 [`CLAUDE.md`](CLAUDE.md)와 `.claude/settings.json`에 있습니다.
+
 ---
 
 ## 🔧 커스터마이징
@@ -546,7 +548,8 @@ Claude Code가 `git`, `gh secret set`, `gh workflow run` 명령을 순서대로 
 morning-tech-briefing/
 ├── .github/workflows/
 │   ├── daily.yml                 # 00:23~07:23 KST 매시 cron, 먼저 시작한 실행이 07:50까지 대기 후 발송(gate), 1Password 키 로드(선택), 이력·비용 캐시, 판정 리포트 아티팩트
-│   └── backtest.yml              # 과거 90일치로 Jev 판정 일괄 검증 (수동 실행)
+│   ├── backtest.yml              # 과거 90일치로 Jev 판정 일괄 검증 (수동 실행)
+│   └── check.yml                 # PR마다 scripts/check.sh 실행 (시크릿 없음)
 ├── briefing.config.json          # 주제·카테고리·개수·색상 정의 (주제 바꾸려면 여기)
 ├── src/
 │   ├── index.mjs                 # 메인 엔트리: 수집 → 판정 → 선별 → 발송 → 이력 기록
@@ -563,9 +566,14 @@ morning-tech-briefing/
 │   ├── email-template.mjs        # HTML 이메일 생성
 │   └── send-email.mjs            # Resend 발송
 ├── scripts/
+│   ├── check.sh                  # PR 전에 통과해야 하는 검사 (npm test, Stop 훅, CI가 같이 씀)
 │   ├── extract-history.mjs       # Actions 로그에서 과거 발송 헤드라인 추출
 │   └── backtest.mjs              # 날짜순 롤링 이력으로 판정 재현, 요약·채점 시트 생성
+├── test/                         # 단위 테스트 (발송 일정 판단, 메일 형식)
 ├── tools/drive-archive/          # (선택) 받은 브리핑을 Google Drive에 보관하는 Apps Script(Code.gs)와 테스트
+├── CLAUDE.md                     # Claude Code용 지침 (코드로 알 수 없는 운영 사실만)
+├── .claude/settings.json         # 되돌릴 수 없는 작업을 막는 deny 규칙 + Stop 훅 등록
+├── .claude/hooks/on-stop.sh      # 클라우드 세션이 끝내기 전에 scripts/check.sh 실행
 ├── .claude/skills/typesafe-ai/   # TypeSafe 스킬 (Claude Code용, 런타임과 무관)
 ├── package.json / package-lock.json
 ├── .env.example

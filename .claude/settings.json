@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/on-stop.sh"]
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Read(.env)",
+      "Read(.env.local)",
+      "Bash(gh workflow run *)",
+      "Bash(gh secret *)",
+      "Bash(gh variable *)",
+      "Bash(gh api *actions/secrets*)",
+      "Bash(gh api *actions/variables*)",
+      "mcp__Resend__send-email",
+      "mcp__Resend__send-batch-emails",
+      "mcp__Resend__send-broadcast",
+      "mcp__Resend__send-new-inbox-email",
+      "mcp__Resend__send-inbox-draft",
+      "mcp__Resend__reply-to-inbox-thread-email",
+      "mcp__Resend__forward-inbox-thread-email",
+      "mcp__Resend__remove-api-key",
+      "mcp__Resend__remove-domain"
+    ]
+  }
+}
