@@ -344,6 +344,14 @@ With a verified domain you can send **to any recipient**, and the email lands in
 
 ---
 
+## 🗄 (optional) Archiving each briefing to Google Drive
+
+A Google Apps Script that saves every briefing email from Gmail to Google Drive as a dated `.md` file, plus a sheet with one row per article. It runs in your own Google account at no cost and saves all past briefings on the first run. Setup steps (in Korean) are in [`tools/drive-archive/README.md`](tools/drive-archive/README.md).
+
+If you change the sender address (`FROM_EMAIL`), change the script's `searchQuery` too, or it will not find new emails.
+
+---
+
 ## 🔐 (optional) Keeping the API keys in 1Password
 
 Instead of putting the API keys in GitHub Secrets, you can keep them in 1Password and have each run read them from there. After that, changing a key means editing the 1Password item only.
@@ -561,6 +569,7 @@ morning-tech-briefing/
 ├── scripts/
 │   ├── extract-history.mjs       # pulls past sent headlines from Actions logs
 │   └── backtest.mjs              # replays judgments with a rolling history; writes summary and grading sheet
+├── tools/drive-archive/          # (optional) Apps Script (Code.gs) that archives received briefings to Google Drive, with tests
 ├── .claude/skills/typesafe-ai/   # TypeSafe skill for Claude Code (not used at runtime)
 ├── package.json / package-lock.json
 ├── .env.example

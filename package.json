@@ -8,7 +8,8 @@
     "start": "node src/index.mjs",
     "test:local": "node src/index.mjs",
     "backtest": "node scripts/backtest.mjs backtest/days.json backtest",
-    "backtest:extract": "node scripts/extract-history.mjs backtest/days.json"
+    "backtest:extract": "node scripts/extract-history.mjs backtest/days.json",
+    "test:drive-archive": "node tools/drive-archive/test.mjs"
   },
   "engines": {
     "node": ">=18"
