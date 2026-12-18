@@ -1,6 +1,9 @@
 node_modules/
 .claude/*
 !.claude/skills/
+# 저장소 규칙(deny)과 Stop 훅은 커밋한다. 개인 설정(.claude/settings.local.json)은 계속 제외
+!.claude/settings.json
+!.claude/hooks/
 .env
 .env.local
 *.log

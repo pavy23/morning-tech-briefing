@@ -1,0 +1,23 @@
+# PR마다, 그리고 main에 들어올 때 scripts/check.sh를 돌린다 (클라우드 세션의 Stop 훅과 같은 검사).
+# 시크릿은 일부러 넘기지 않는다. 이 저장소에 올린 브랜치의 PR에서도 저장소 시크릿이 열리기 때문이다.
+# 브랜치 보호에서 필수 검사로 고를 이름은 이 작업의 이름 "check"다. 조건(if)을 걸지 않는다: 건너뛴 작업도 통과로 친다.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - run: bash scripts/check.sh
