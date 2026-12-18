@@ -342,6 +342,14 @@ GitHub 문서도 부하가 높으면 `schedule` 이벤트가 지연되거나 일
 
 ---
 
+## 🗄 (선택) 받은 브리핑을 Google Drive에 매일 보관
+
+Gmail로 받은 브리핑을 날짜별 `.md` 파일과 기사 목록 시트(기사 1건 = 1행)로 Drive에 쌓는 Google Apps Script입니다. 본인 구글 계정에서 돌아가서 비용이 없고, 처음 실행하면 지난 메일도 모두 저장합니다. 설치 방법은 [`tools/drive-archive/README.md`](tools/drive-archive/README.md)를 보세요.
+
+발신 주소(`FROM_EMAIL`)를 바꾸면 이 스크립트의 `searchQuery`도 같이 바꿔야 새 메일을 찾습니다.
+
+---
+
 ## 🔐 (선택) API 키를 1Password로 관리
 
 API 키를 GitHub Secrets에 직접 넣는 대신 1Password에 두고, 실행할 때마다 1Password에서 읽어 오게 할 수 있습니다. 그 뒤로 키를 바꿀 때는 1Password 항목만 고치면 됩니다.
@@ -557,6 +565,7 @@ morning-tech-briefing/
 ├── scripts/
 │   ├── extract-history.mjs       # Actions 로그에서 과거 발송 헤드라인 추출
 │   └── backtest.mjs              # 날짜순 롤링 이력으로 판정 재현, 요약·채점 시트 생성
+├── tools/drive-archive/          # (선택) 받은 브리핑을 Google Drive에 보관하는 Apps Script(Code.gs)와 테스트
 ├── .claude/skills/typesafe-ai/   # TypeSafe 스킬 (Claude Code용, 런타임과 무관)
 ├── package.json / package-lock.json
 ├── .env.example
