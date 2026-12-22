@@ -24,7 +24,8 @@ syntax() {
 
 step "문법 검사" syntax
 tests=(test/*.test.mjs)
-if [ ${#tests[@]} -gt 0 ]; then step "단위 테스트" node --test "${tests[@]}"; fi
+# spec: 실패한 테스트를 맨 끝에 모아 보여 준다. Stop 훅은 출력의 끝부분만 Claude에게 돌려주는데, Node 22의 기본 출력(TAP)은 실패가 중간에 묻힌다
+if [ ${#tests[@]} -gt 0 ]; then step "단위 테스트" node --test --test-reporter=spec "${tests[@]}"; fi
 step "Drive 보관 스크립트 테스트" node tools/drive-archive/test.mjs
 
 if [ ${#failed[@]} -gt 0 ]; then

@@ -159,6 +159,7 @@ jobs:
           NEWS_EFFORT: ${{ vars.NEWS_EFFORT }}
           NEWS_MAX_SEARCHES: ${{ vars.NEWS_MAX_SEARCHES }}
           NEWS_TOPUP_SEARCHES: ${{ vars.NEWS_TOPUP_SEARCHES }}
+          NEWS_SEARCH_TOOL: ${{ vars.NEWS_SEARCH_TOOL }}
           # Gemini (기본 모델이 Gemini이거나, Claude 장애 시 백업)
           GEMINI_API_KEY: ${{ steps.op.outputs.GEMINI_API_KEY || secrets.GEMINI_API_KEY }}
           RESEND_API_KEY: ${{ steps.op.outputs.RESEND_API_KEY || secrets.RESEND_API_KEY }}

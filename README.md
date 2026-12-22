@@ -9,7 +9,7 @@ Every morning **around 08:00 KST** this project collects the day's top global ne
 - 🧪 **TypeSafe (Jev) judgments** drop repeats from earlier days, same-day duplicates, generic commentary and off-topic items, then keep 10 (optional, about $0.01 a day)
 - 📧 **Resend** delivers the HTML email (free tier: 3,000 a month)
 - 🎨 The same card design as the web app
-- 💸 **API cost shown automatically**: the email footer and the Actions run summary show this run, month to date and a monthly run rate, with a warning above a threshold (default $50). Expect about $25–35 a month with Sonnet 5.5
+- 💸 **API cost shown automatically**: the email footer and the Actions run summary show this run, month to date and a monthly run rate, with a warning above a threshold (default $50). About $35 a month with Sonnet 5.5
 
 The prompts and the email copy are in Korean. See [Changing the topics](#-changing-the-topics--briefingconfigjson) for how to adapt them.
 
@@ -78,9 +78,10 @@ In the repository: **Settings → Secrets and variables → Actions → "New rep
 
 > (optional) Values you can set under the **Variables** tab
 > - `MODEL` — collection model. Defaults to `claude-sonnet-5-5`. Use `claude-haiku-5-5` to cut cost, or `gemini-3.6-flash` to go back to Gemini
-> - `FALLBACK_MODEL` — backup when the primary model fails. Empty means `gemini-3.6-flash` for a Claude primary and `gemini-3.5-flash-lite` for a Gemini primary; setting it equal to `MODEL` disables the fallback
+> - `FALLBACK_MODEL` — backup when the primary model fails, or when Claude keeps returning batches suspected of being made up. Empty means `gemini-3.6-flash` for a Claude primary and `gemini-3.5-flash-lite` for a Gemini primary; setting it equal to `MODEL` disables the fallback
 > - `NEWS_EFFORT` (default `medium`), `NEWS_MAX_SEARCHES` (default 25) — Claude's effort level and its web-search cap per run (each search costs $0.01)
-> - `NEWS_TOPUP_SEARCHES` (default 10) — search cap of the top-up request that looks for more stories in categories that came up short; 0 disables it
+> - `NEWS_TOPUP_SEARCHES` (default 24) — search cap of the top-up request that looks for more stories in categories still short after selection: 6 searches per short category, up to this total; 0 disables it
+> - `NEWS_SEARCH_TOOL` (default `web_search_20250305`) — version of Claude's web search tool
 > - `COST_ALERT_USD` (default 50) — warn in the email and in Actions when the monthly run rate exceeds this many USD
 > - `ANTHROPIC_WORKSPACE_ID` — only for a personal key that is not scoped to a workspace (`wrkspc_...`)
 > - `SEND_AT` (default `07:50`) — send time (KST, `HH:MM`). Scheduled runs wait until then before sending
@@ -131,9 +132,11 @@ src/index.mjs  (topics, categories and colors come from briefing.config.json)
 
 Measured on 2026-10-08 (Sonnet 5.5, three runs): all 16–18 items had an address confirmed by the search results, and 0–3 of them were digest or listing pages that became search links. After the prompt began asking for the original publisher or the official announcement, all 18 were article links.
 
-**Category top-up** — how many stories one request returns varies from 10 to 18 a day. The 2026-10-08 Actions check got only 12, and both robotics candidates were dropped as repeats, so the briefing had no robotics story. So when a category has fewer stories with a confirmed article address than selection needs (the config `count` + 1), a **short fresh request** looks for more in just those categories (up to `NEWS_TOPUP_SEARCHES` searches, publication up to 72 hours old, with the stories already chosen listed to avoid duplicates). Continuing the first conversation instead re-wrote its search results to the cache and cost $1.70 a run; the fresh request cost $1.16.
+**Publication window** — stories from the last 24 hours come first, then up to 48 hours. On Sunday and Monday mornings (KST) those 48 hours hold almost no US or European weekday, so the limit is 72 hours. From 2026-11-21 to 12-22 the main request found 15 stories on average from Tuesday to Friday and 10 on Sundays and Mondays.
 
-**Avoiding recent stories** — the collection requests (the Claude request and its category top-up, and the Gemini backup) include the headlines of the last three briefings (about 30) and ask for no event already covered, while later developments ("launch imminent" → launched, talks → a signed deal) are still welcome. On 2026-11-08, 9 of 19 candidates were dropped as repeats and no spare candidate was left. Jev still makes the final repeat call against 14 days of history. Log line: `[fetch-news] 최근 발송 30건(11-05·11-06·11-07)과 같은 사건은 빼도록 요청`.
+**Category top-up** — how many stories one request returns varies from 6 to 20 a day, and removing repeats and duplicates leaves fewer. So **after selection**, when a category is below its quota, a short fresh request looks for more in just those categories (6 searches per category, a publication window one day longer than the main request, with every candidate so far listed to avoid duplicates), and judging and selection run once more. If that leaves fewer stories than before, the first selection is kept. Previously the top-up was decided before repeats were removed and always had 10 searches however many categories were short; 10 of the 32 briefings sent from 2026-11-21 to 12-22 went out short of the total or of a category (on 12-07 five repeats were dropped, leaving 8 stories and none for XR or space). Continuing the first conversation instead re-wrote its search results to the cache and cost $1.70 a run; the fresh request cost $1.16.
+
+**Avoiding recent stories** — the collection requests (the Claude request and its category top-up, and the Gemini backup) include the headlines of the last seven briefings (about 70) and ask for no event already covered, while later developments ("launch imminent" → launched, talks → a signed deal) are still welcome. On 2026-11-08, 9 of 19 candidates were dropped as repeats and no spare candidate was left. It started with the last three; of the 43 repeats removed from 2026-11-21 to 12-22, 21 matched a story sent four to seven briefings earlier, so it is now seven. Jev still makes the final repeat call against 14 days of history. Log line: `[fetch-news] 최근 발송 70건(12-15·…·12-21)과 같은 사건은 빼도록 요청`.
 
 **Gemini (backup)** — The URLs Gemini returns are either Google grounding redirects (which expire and 404 later) or addresses the
 model made up. So `fetch-news.mjs` does the following **at collection time**:
@@ -154,8 +157,10 @@ went out as a normal email). Every URL in such a batch is fabricated, so almost 
 `fetch-news.mjs` therefore **tallies link resolution on every attempt**:
 
 - If fewer than `MIN_GROUNDED_LINKS` links resolve to real articles, the attempt is treated as hallucinated and **collection is retried**. The default scales with the number of stories requested: **30%, at least 3** (10 requested → 3, 20 candidates → 6). On healthy days 12–16 of 20 survive; on hallucinated days 2–3 do
-- If the primary model returns **zero search sources** (grounding chunks for Gemini, search results for Claude), web search did not run, and the attempt is retried regardless of the link count (on 2026-09-25 three fabricated URLs happened to be live and slipped past the count alone)
-- Across up to 6 attempts the result with the **most real links** wins (if all fail, it still sends, on the grounds that a weak briefing beats a missing one)
+- So that a thin news day is not mistaken for a hallucinated one, a Claude batch passes below that count when **at least 80% of its items have an article address from the search results**, and the category top-up fills the rest (on the 32 sending days from 2026-11-21 to 12-22 this share was 89–100%). Fewer than 5 items still triggers a retry
+- If the primary model returns **zero search sources** (grounding chunks for Gemini, search results for Claude), web search did not run, and the attempt is retried regardless of the link count (on 2026-09-25 three fabricated URLs happened to be live and slipped past the count alone). If this happens in the category top-up, only those stories are thrown away
+- The best of up to 6 attempts is used (for quality reasons Claude, at about $0.9 a run, collects again at most twice): a batch not suspected of being made up, then one that did search the web, then the one with the most real links. If Claude returns only suspect batches, the backup model is tried before one of them is sent. If all fail, it still sends, on the grounds that a weak briefing beats a missing one. With no story at all it sends nothing and fails, so that the next scheduled run of the day tries again
+- Once 15 minutes have passed since the start, it stops retrying and skips the top-up as long as there is something to send (the job is cut off at 25 minutes)
 - Each attempt logs `items / search sources / real links / search fallbacks`, and each item is tagged `⚠️검색폴백` when it fell back, so the threshold can be tuned from a few days of logs
 - **Publication dates (Gemini)**: Gemini grounding carries no publication time, and two-year-old stories once got in (the 2026-11-03 check run: the ChatGPT Search launch, Claude 3.5 Sonnet computer use and other 2024 stories). Items collected with Gemini therefore get a date from the article page's publication metadata, then the date in the address (`/2024/10/31/`), then the date the model wrote, and **items older than 72 hours are dropped**. Items with no date at all are kept. The log line `[date] 게시일 확인: 페이지 · 주소 · 모델 · 모름 → N건 제외` (dates found from page / address / model / unknown → N dropped) and the list under it show what happened; if many are dropped, the checks above trigger a retry. Claude chooses from search results that carry the publication time, so it skips this step
 
@@ -176,9 +181,10 @@ Jev does not generate text; it returns typed judgments only (a yes/no probabilit
 | Reader relevance | 0–3 score against the role and interests in `READER_PROFILE` (Score) | Recorded only (a proposed order is logged) |
 | Category | One of the configured categories (Choice) | Recorded only |
 
-**Selection flow**: ask the collection model for twice the target (`candidates` in `briefing.config.json`, default 20), excluding events from the last three briefings → Jev judges →
+**Selection flow**: ask the collection model for twice the target (`candidates` in `briefing.config.json`, default 20), excluding events from the last seven briefings → Jev judges →
 remove off-topic, generic, repeats and duplicates → fill the configured category quotas (e.g. AI 3, XR 2, space 2, robotics 3) →
-top up in order with what remains. Ordering keeps Gemini's importance order. Relevance ordering will be enabled after the reader has graded it.
+fill any slots left in order → if a category is still below its quota, look for more in that category and judge and select once more (the category top-up above).
+Ordering keeps the collection model's importance order. Relevance ordering will be enabled after the reader has graded it.
 
 Evidence (87-day backtest, 2026-06-22 to 09-19, 852 items):
 
@@ -197,10 +203,10 @@ only clear commentary. Repeats plus generic items can remove about a quarter of 
 
 Conditions and outputs:
 
-- Judgments run only when `TYPESAFE_API_KEY` is set. If it is missing or the call fails, the pipeline **falls back to
-  sending the first `total` items from Gemini**, so the email is never skipped
-- The `JEV_SELECT=shadow` repository variable records judgments without changing the email (and collects only the target count)
-- 41 requests a day (1 for pairs + 2 per candidate × 20), about 60k input tokens → about $0.003 a day at the published price
+- Judgments run only when `TYPESAFE_API_KEY` is set. If it is missing or the call fails, the pipeline **only fills the
+  category quotas, without removing repeats or duplicates**, so the email is never skipped
+- The `JEV_SELECT=shadow` repository variable records judgments and sends the collected stories as they are (it collects only the target count and makes no category top-up, so fewer than 10 may go out)
+- 41 requests per judging pass (1 for pairs + 2 per candidate × 20; a day with a top-up judges twice), about 220k input tokens → about $0.01 at the published price
 - Log layout: `(c01)…` candidate list → `[shadow]` per-item judgments → `[select]` removals with reasons → `📬 발송 목록` (sent list).
   `out/judge-YYYY-MM-DD.json` (judgments plus selection rationale) is uploaded as the `shadow-report-*` artifact for 90 days
 - Sent headlines are kept in `.briefing-state/history.json` and carried between runs through the Actions cache
@@ -243,7 +249,7 @@ npm start
 The console prints the candidates, judgments and sent list, and the email goes out. `SKIP_EMAIL=1 npm start` runs everything without sending.
 If `.env` holds 1Password secret references (`op://…`) in place of the API keys, run it through the 1Password CLI: `op run --env-file=.env -- npm start`.
 
-After changing code, run `npm test` (= `bash scripts/check.sh`). It runs the syntax check and the tests (`test/`, `tools/drive-archive/`) in a few seconds, with no API keys. GitHub Actions runs the same checks on every PR (the `check` job), and a Claude Code cloud session has to pass them through a Stop hook before it can finish. The rules for Claude Code are in [`CLAUDE.md`](CLAUDE.md) and `.claude/settings.json`.
+After changing code, run `npm test` (= `bash scripts/check.sh`). It runs the syntax check and the tests (`test/`, `tools/drive-archive/`) in a few seconds, with no API keys. On every PR, GitHub Actions (the `check` job) runs the same checks plus one full send against fake APIs, and a Claude Code cloud session has to pass them through a Stop hook before it can finish. The rules for Claude Code are in [`CLAUDE.md`](CLAUDE.md) and `.claude/settings.json`.
 
 ---
 
@@ -387,16 +393,16 @@ the avatar empty is recommended (it has no effect on functionality).
 
 ---
 
-## 💰 Cost — about $25–35 a month with Claude Sonnet 5.5
+## 💰 Cost — about $35 a month with Claude Sonnet 5.5
 
 | Item | Cost |
 |------|------|
 | GitHub Actions | Free (free for public repos; 2,000 minutes a month for private ones). A sending run takes 2–3 minutes; the remaining schedules on a day already sent exit in seconds. Waiting until 07:50 (up to 3 hours a day) also counts as run time, so **a private repository can go over 2,000 minutes a month** |
 | Resend | Free (3,000 a month; this uses 30) |
-| Claude API — `claude-sonnet-5-5` (default) | Measured 2026-10-08: **$0.83–0.89 a run** without a top-up = 24–25 web searches ($0.24–0.25) + about $0.6 of tokens (190k–210k cache writes, 300k–410k cache reads, about 8k output); **$1.16** with a category top-up → **about $25–35 a month** |
+| Claude API — `claude-sonnet-5-5` (default) | Measured 2026-10-08: **$0.83–0.89 a run** without a top-up = 24–25 web searches ($0.24–0.25) + about $0.6 of tokens (190k–210k cache writes, 300k–410k cache reads, about 8k output); **$1.16** with a category top-up. The 32 sends from 2026-11-21 to 12-22 averaged **$1.15** ($0.75–1.29; $1.23 on days with a top-up) → **about $35 a month** |
 | Claude API — `claude-haiku-5-5` (optional) | Same day, same settings: $0.29–0.47 a run → about $9–14 a month |
 | Gemini API (backup) | Used only when Claude fails. `gemini-3.6-flash`: about 1k input + 10k output tokens a run (thinking included) → about $0.04 (introductory price; about $0.08 from 2027). Grounded searches are free up to 5,000 a month |
-| TypeSafe (Jev) | Optional. 41 requests and about 220k input tokens a day → **about $0.01 a day, $0.3 a month** (input $0.042/M, output free). One 87-day backtest is about $0.3 |
+| TypeSafe (Jev) | Optional. 41 requests and about 220k input tokens per judging pass = **about $0.01** (input $0.042/M, output free). A day with a top-up judges twice, so **$0.3–0.6 a month**. One 87-day backtest is about $0.3 |
 
 Prices per million tokens as of 2026-10-08 ([Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing)): Sonnet 5.5 input $2, output $10, cache read $0.10, cache write $2.50; Haiku 5.5 input $0.10, output $0.50 ($0.50 and $2.50 for prompts over 100k tokens); web search $10 per 1,000 searches. Search results are also billed as input tokens, and they accumulate as the search loop repeats within one response, so requests enable automatic caching (`cache_control`) to pay the cache-read rate on the part that is re-read.
 
@@ -404,7 +410,7 @@ Prices per million tokens as of 2026-10-08 ([Claude pricing](https://platform.cl
 
 - Every run multiplies the usage in the API responses (tokens, web searches) by the prices above and appends the estimate to `.briefing-state/costs.json` (kept in the Actions cache)
 - **Email footer**: `API 비용(추정) 이번 실행 $0.84 · 10월 누적 $… · 월 환산 $… (최근 발송 7회 평균 × 30, 경고 기준 $50.00)` — estimated API cost: this run, month to date, monthly run rate (average of the last 7 sends × 30), alert threshold
-- **Actions run summary**: a table per stage (collection, judgment) with model, tokens, searches and cost
+- **Actions run summary**: a table per stage (collection, top-up, judgment) with model, tokens (cache included), searches and cost
 - When the run rate exceeds `COST_ALERT_USD` (default 50), the email shows **a yellow warning at the top** and Actions shows a warning → consider setting `MODEL` to `claude-haiku-5-5` or lowering `NEWS_MAX_SEARCHES`
 - Month to date includes manual test runs (`skip_email`); the run rate uses only runs that sent an email
 - These are estimates. The exact bill is in the Claude Console Usage and Cost pages (Google AI Studio for Gemini). For Haiku 5.5 the per-iteration prompt size of the search loop is not reported, so a combined input over 100k tokens is priced at the higher rate (an upper bound)
@@ -443,7 +449,7 @@ Free-tier limits vary by model and date; check the Google AI Studio pricing page
 | `gemini-3.6-flash` (backup) | 20 | 19/20 real article links (no publication dates) | 50 s | about $0.05 |
 
 - Claude includes only stories whose publication time it confirmed in the search results, so some days it returns fewer than 20. Gemini gives no dates, so filtering old stories falls to Jev (the same morning's run lost 5 of 20 as repeats)
-- Claude uses the basic web search tool (`web_search_20250305`). Dynamic filtering (`web_search_20260209`), which filters results with code, uses fewer tokens, but in four Sonnet 5.5 runs the search code kept failing, spent the search cap and returned only 10–12 stories. `NEWS_SEARCH_TOOL` switches it
+- Claude uses the basic web search tool (`web_search_20250305`). Dynamic filtering (`web_search_20260209`), which filters results with code, uses fewer tokens, but in four Sonnet 5.5 runs the search code kept failing, spent the search cap and returned only 10–12 stories. The `NEWS_SEARCH_TOOL` variable switches it
 - `NEWS_EFFORT=high` doubled the cost ($1.35) under the same settings without more candidates
 - `gemini-2.5-flash` and `gemini-2.5-flash-lite` **shut down on the Gemini API on 2026-10-16**
 
@@ -486,13 +492,13 @@ Free-tier limits vary by model and date; check the Google AI Studio pricing page
 - `This API key is not scoped to a workspace` → use a key scoped to a workspace, or add `ANTHROPIC_WORKSPACE_ID` (`wrkspc_...`) under Variables
 
 **Claude 529 overloaded / 429**
-- Transient. The run retries after 20 s and 40 s and switches to the Gemini backup after the third failure
+- Transient. The run retries after 20 s and 40 s and switches to the Gemini backup after the third failure. A response with a broken format, or one that does not finish within 5 minutes, counts toward the same three; a request declined before any story was written (`stop_reason: refusal`) goes to the backup right away
 
 **A cost warning at the top of the email ("API 비용 월 환산 … 초과")**
 - The average of recent sends × 30 exceeded `COST_ALERT_USD` (default $50). Set `MODEL` to `claude-haiku-5-5` or lower `NEWS_MAX_SEARCHES`; change the threshold itself with `COST_ALERT_USD`
 
 **Claude returns only a dozen or so candidates, or a category is empty**
-- It includes only stories whose date and address it confirmed by search (10–18 when measured). Short categories get a top-up request; the log line `보충: … 요청 → N건 추가` (top-up requested → N added) shows it. If categories are still often short, raise `NEWS_TOPUP_SEARCHES` (default 10) or `NEWS_MAX_SEARCHES` (default 25); each search costs $0.01
+- It includes only stories whose date and address it confirmed by search (6–20 when measured). Categories still short after selection get a top-up request; the log line `보충: … 요청 → N건 추가` (top-up requested → N added) shows it, and the `검색어` line under it lists the queries. If categories are still often short, raise `NEWS_MAX_SEARCHES` (default 25) for the main request, or `TOPUP_SEARCHES_PER_CATEGORY` (6 per short category) in `src/claude-news.mjs` for the top-up; each search costs $0.01. `NEWS_TOPUP_SEARCHES` (default 24) is only the overall cap of the top-up, so raising it alone changes nothing
 
 **"GEMINI_API_KEY 환경변수가 없습니다" (with a Gemini primary model) / "TO_EMAIL 환경변수가 없습니다"** (environment variable missing)
 - A Secret from step 3 is missing or misspelled. Names are case-sensitive
@@ -517,8 +523,8 @@ Free-tier limits vary by model and date; check the Google AI Studio pricing page
 
 **Every story is generic commentary or a non-existent announcement (e.g. "○○ 2.0 launch imminent")**
 - A batch the model made up without Google Search grounding. A log line like `실제 기사 링크 0/20` (real links 0/20) followed by
-  `그라운딩 누락(환각 배치) 의심 → 재시도` (suspected hallucinated batch → retry) means the guard fired
-- If it still failed after 6 attempts and sent anyway, the log ends with a `재시도 후에도 실제 기사 링크 N개뿐` warning → re-run manually
+  a line ending in `(환각 배치) 의심 → 재시도` (suspected hallucinated batch → retry) means the guard fired
+- If every attempt failed and it sent anyway, the log has a `재시도 후에도 실제 기사 링크 N개뿐` (only N real links) or `재시도 후에도 웹 검색 없이 쓴 결과뿐` (only answers written without web search) warning → re-run manually
 - If real news keeps triggering retries every day, lower `MIN_GROUNDED_LINKS` (see how many real links a normal day has)
 
 **The email often shows "🔎 관련 기사 검색" instead of "🔗 원문 보기"**
@@ -529,7 +535,7 @@ Free-tier limits vary by model and date; check the Google AI Studio pricing page
 - Not enough candidates survive after removing repeats and generic items. Raise `candidates` in `briefing.config.json` to 25–30
 
 **`[judge] 판정 실패` (judgment failed) appears**
-- A TypeSafe outage or key problem. That day the first 10 collected items were sent automatically, so the email is fine. If it recurs, check the key
+- A TypeSafe outage or key problem. That day's email goes out with the category quotas filled but without repeats and duplicates removed. If it recurs, check the key
 
 **JSON parse errors**
 - The code recovers truncated JSON in most cases. If it keeps failing, raise `maxOutputTokens` or change the model
@@ -553,19 +559,20 @@ morning-tech-briefing/
 ├── .github/workflows/
 │   ├── daily.yml                 # hourly crons 00:23–07:23 KST, the first to start waits until 07:50 and sends (gate), optional 1Password key loading, history and cost cache, judgment report artifact
 │   ├── backtest.yml              # replays the last 90 days through the Jev judgments (manual)
-│   └── check.yml                 # runs scripts/check.sh on every PR (no secrets)
+│   └── check.yml                 # runs scripts/check.sh and the whole-pipeline test on every PR (no secrets)
 ├── briefing.config.json          # topics, categories, counts, colors (edit this to change topics)
 ├── src/
 │   ├── index.mjs                 # entry point: collect → judge → select → send → record history
 │   ├── config.mjs                # loads and validates briefing.config.json
 │   ├── secrets.mjs               # stops a run whose API keys are still unresolved 1Password references
 │   ├── fetch-news.mjs            # collection (per-model routing, retries, backup switch) + link resolution + hallucinated-batch guard
+│   ├── items.mjs                 # category normalization and importance order (shared by collection and selection)
 │   ├── article-date.mjs          # reads an article's publication date from page metadata or its address (drops stale Gemini items)
-│   ├── claude-news.mjs           # Claude + web search collection, checks article addresses against the results
+│   ├── claude-news.mjs           # Claude + web search collection and category top-up, checks article addresses against the results
 │   ├── cost.mjs                  # API cost estimate, ledger (.briefing-state/costs.json), monthly run rate
 │   ├── schedule.mjs              # skips duplicate scheduled sends (cron or as_scheduled), computes the schedule lag
 │   ├── judge.mjs                 # TypeSafe (Jev) judgments (repeat, duplicate, generic, off-topic, relevance, category)
-│   ├── select.mjs                # removal, quotas and final selection from the judgments
+│   ├── select.mjs                # removal, quotas, final selection and the top-up of short categories
 │   ├── history.mjs               # sent-headline history (.briefing-state/, kept in the Actions cache)
 │   ├── email-template.mjs        # HTML email
 │   └── send-email.mjs            # Resend delivery
@@ -573,7 +580,7 @@ morning-tech-briefing/
 │   ├── check.sh                  # checks that have to pass before a PR (shared by npm test, the Stop hook and CI)
 │   ├── extract-history.mjs       # pulls past sent headlines from Actions logs
 │   └── backtest.mjs              # replays judgments with a rolling history; writes summary and grading sheet
-├── test/                         # unit tests (scheduled-run decisions, email format)
+├── test/                         # unit tests (schedule, collection and backup switch, selection and top-up, time limits, email format, cost) + a whole-pipeline test
 ├── tools/drive-archive/          # (optional) Apps Script (Code.gs) that archives received briefings to Google Drive, with tests
 ├── CLAUDE.md                     # instructions for Claude Code (only operational facts the code doesn't show)
 ├── .claude/settings.json         # deny rules for actions that can't be undone + the Stop hook

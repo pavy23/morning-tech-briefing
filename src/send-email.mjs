@@ -7,6 +7,8 @@ export async function sendEmail({ to, from, subject, html, text, idempotencyKey 
 
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
+    // 응답 없이 매달리면 index.mjs의 재시도까지 가지 못한다. 같은 Idempotency-Key로 다시 보내므로 두 번 발송되지 않는다
+    signal: AbortSignal.timeout(30_000),
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,

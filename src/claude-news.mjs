@@ -4,9 +4,8 @@
 // Gemini 그라운딩과 달리 검색 결과에 발행처의 실제 기사 주소와 page_age(페이지 갱신 시점)가
 // 그대로 오므로, 모델이 쓴 URL을 검색 결과 목록과 대조해 "검색으로 확인된 기사"인지 코드로 판별한다.
 
-import Anthropic from "@anthropic-ai/sdk";
 import { config, quotasFor, normalizeCategory } from "./config.mjs";
-import { recordUsage } from "./cost.mjs";
+import { recordUsage, estimateUsd } from "./cost.mjs";
 import { recentBlock, recentRule } from "./history.mjs";
 
 export function isClaudeModel(model) {
@@ -28,16 +27,45 @@ function intEnv(name, fallback) {
 
 // 검색 한 번에 $0.01. 한도를 넘긴 검색은 실패로 돌아오므로 프롬프트에도 같은 숫자를 알려 준다.
 export const searchBudget = () => intEnv("NEWS_MAX_SEARCHES", 25);
-// 분야가 모자랄 때 그 분야만 더 찾는 보충 요청의 검색 한도. 0이면 보충 안 함.
-const topupBudget = () => {
+// 선별 뒤에 분야가 모자랄 때 그 분야만 더 찾는 보충 요청의 검색 횟수: 분야마다 6회, 합쳐서 NEWS_TOPUP_SEARCHES(기본 24)까지.
+// 0이면 보충 안 함. 예전에는 분야 수와 상관없이 10회였는데, 2026-11-21~12-22에 한 분야를 찾은 날은 부탁한 23건 중
+// 19건을 찾았지만 네 분야를 한꺼번에 찾은 날은 51건 중 16건에 그쳤다.
+const TOPUP_SEARCHES_PER_CATEGORY = 6;
+export const topupBudget = (categories) => {
   const raw = String(process.env.NEWS_TOPUP_SEARCHES ?? "").trim();
-  return raw !== "" && Number.isFinite(Number(raw)) ? Math.max(0, Math.floor(Number(raw))) : 10;
+  const cap = raw !== "" && Number.isFinite(Number(raw)) ? Math.max(0, Math.floor(Number(raw))) : 24;
+  return Math.min(cap, categories * TOPUP_SEARCHES_PER_CATEGORY);
 };
 const effortLevel = () => String(process.env.NEWS_EFFORT || "medium").trim().toLowerCase();
 // 서버 쪽 검색 루프는 10회 반복마다 pause_turn으로 멈춘다. 그대로 돌려보내 이어 가게 하는 횟수 상한.
 const MAX_CONTINUATIONS = 5;
+// 요청 하나(이어 받기 포함)를 기다리는 시간. 2026-11-21~12-22 발송 32번은 본 요청과 보충을 합쳐 59~101초에 끝났다.
+// SDK의 timeout은 응답이 시작될 때까지만 재서, 받던 중에 멈추면 작업 제한 시간(25분)까지 매달린다.
+// 본 요청이 세 번 멈춰도 백업 모델로 넘길 시간이 남게 정했다.
+const MAIN_TIMEOUT_MIN = 5;
+const TOPUP_TIMEOUT_MIN = 3;
 
-export function buildClaudePrompt(cfg = config, want = cfg.total, budget = searchBudget(), recent = []) {
+// 본 요청이 받는 기사의 게시 시점 한도(시간). 보충은 여기에 24시간을 더한다. 일·월요일 아침(KST)에서 48시간을 거슬러 가면
+// 미국·유럽의 평일이 하루도 다 들어가지 않거나 하루뿐이라 하루 넓힌다. 2026-11-21~12-22에 본 요청이 모은 건수는
+// 일·월 평균 10건, 화~금 평균 15건이었고, 건수나 분야가 모자란 채 나간 10일 중 7일이 일·월이었다.
+export function freshnessHours(todayKst) {
+  const weekday = new Date(`${todayKst}T00:00:00Z`).getUTCDay(); // 0 일요일, 1 월요일
+  return weekday <= 1 ? 72 : 48;
+}
+
+// 항목 형식 (본 요청·보충 요청 공용). fetch-news.mjs의 "### N" 파서가 이 줄들을 읽는다.
+function itemFormat(firstNo, category) {
+  return `### ${firstNo}
+카테고리: ${category}
+헤드라인: 한국어 헤드라인 (60자 이내)
+요약: 핵심 내용 요약 (100~150자 한국어). 검색으로 확인한 사실만 쓰고, 기사에 있는 구체적 수치·고유명사를 포함하세요.
+출처: 출처 언론사명
+URL: 검색 결과에 나온 그 기사의 주소 그대로
+검색어: 원문 기사를 다시 찾을 수 있는 키워드 3~4개. 원문 기사 제목에 나오는 회사·제품·인물 같은 고유명사 위주로, 원문 기사의 언어 그대로 씁니다 (영어 기사면 영어).
+중요도: high`;
+}
+
+export function buildClaudePrompt(cfg = config, want = cfg.total, budget = searchBudget(), recent = [], maxAge = 48) {
   const quotas = quotasFor(want, cfg);
   const allowed = cfg.categories.map((c) => c.key).join(", ");
   const scope = cfg.categories
@@ -49,17 +77,10 @@ export function buildClaudePrompt(cfg = config, want = cfg.total, budget = searc
 분야와 권장 건수:
 ${scope}
 
-${recentBlock(recent)}### 1
-카테고리: ${cfg.categories[0].key}
-헤드라인: 한국어 헤드라인 (60자 이내)
-요약: 핵심 내용 요약 (100~150자 한국어). 검색으로 확인한 사실만 쓰고, 기사에 있는 구체적 수치·고유명사를 포함하세요.
-출처: 출처 언론사명
-URL: 검색 결과에 나온 그 기사의 주소 그대로
-검색어: 원문 기사를 다시 찾을 수 있는 키워드 3~4개. 원문 기사 제목에 나오는 회사·제품·인물 같은 고유명사 위주로, 원문 기사의 언어 그대로 씁니다 (영어 기사면 영어).
-중요도: high
+${recentBlock(recent)}${itemFormat(1, cfg.categories[0].key)}
 
 규칙:
-- 게시 시점: 오늘(KST) 기준 최근 24시간 이내 기사를 우선하고, 모자라면 48시간 이내 기사로 채웁니다. 그보다 오래됐거나 게시 시점을 확인할 수 없는 기사는 넣지 않습니다.
+- 게시 시점: 오늘(KST) 기준 최근 24시간 이내 기사를 우선하고, 모자라면 ${maxAge}시간 이내 기사로 채웁니다. 그보다 오래됐거나 게시 시점을 확인할 수 없는 기사는 넣지 않습니다.
 - URL은 검색 결과에 실제로 나온 개별 기사 주소만 씁니다. 홈페이지·섹션 페이지·추측한 주소는 쓰지 않습니다.
 - 출처는 처음 보도한 언론사나 회사·기관의 공식 발표를 우선하고, 다른 기사를 옮겨 실은 집계·요약 사이트는 피합니다.
 - 여러 소식을 묶은 요약 페이지(뉴스레터, "오늘의 AI 뉴스" 모음 등)의 주소는 쓰지 않습니다. 거기서 본 소식은 원 기사를 다시 검색해 그 주소를 씁니다.
@@ -79,14 +100,16 @@ export function hasClaudeCredentials(env = process.env) {
     (has("ANTHROPIC_FEDERATION_RULE_ID") && has("ANTHROPIC_ORGANIZATION_ID"));
 }
 
+// SDK는 실제로 부를 때 불러온다. scripts/check.sh의 테스트가 npm 설치 없이도 돌아야 하기 때문이다 (CI와 새 클라우드 세션).
 let client = null;
-function claudeClient() {
+async function claudeClient() {
   if (client) return client;
   if (!hasClaudeCredentials()) {
     const e = new Error("Anthropic 인증 정보가 없습니다 (Secrets에 ANTHROPIC_API_KEY를 등록하세요)");
     e.status = 401;
     throw e;
   }
+  const { default: Anthropic } = await import("@anthropic-ai/sdk");
   const workspace = String(process.env.ANTHROPIC_WORKSPACE_ID || "").trim();
   const apiKey = String(process.env.ANTHROPIC_API_KEY || "").trim();
   client = new Anthropic({
@@ -204,30 +227,12 @@ function sumUsage(responses) {
   return u;
 }
 
-// 분야별로 "기사 주소가 확인된" 항목이 선별에 필요한 수(설정 count + 여유 1)보다 적으면
-// 권장 건수까지 채우도록 더 찾을 건수를 돌려준다. 예: 2026-10-08 Actions 실행은 로봇 후보가 2건뿐이었고
-// 둘 다 재탕으로 빠져 발송 목록에 로봇 분야가 0건이 됐다.
-export function categoryShortfall(items, want, isArticle, cfg = config) {
-  const quotas = quotasFor(want, cfg);
-  const have = {};
-  for (const it of items) {
-    if (!it.sourceVerified || !isArticle(it.url)) continue;
-    const key = normalizeCategory(it.category);
-    if (key) have[key] = (have[key] || 0) + 1;
-  }
-  return cfg.categories
-    .map((c) => {
-      const target = quotas.find((q) => q.key === c.key)?.count ?? c.count;
-      const got = have[c.key] || 0;
-      return { key: c.key, need: got < c.count + 1 ? Math.max(0, target - got) : 0 };
-    })
-    .filter((x) => x.need > 0);
-}
-
-// 보충은 첫 대화를 잇지 않고 짧은 새 대화로 보낸다. 첫 대화를 이으면 앞의 검색 결과 전체(30만 토큰 안팎)가
+// 보충: 재탕·중복을 뺀 선별 결과에서 모자란 분야만 더 찾는다 (select.mjs의 judgeAndSelect가 부른다).
+// 첫 대화를 잇지 않고 짧은 새 대화로 보낸다. 첫 대화를 이으면 앞의 검색 결과 전체(30만 토큰 안팎)가
 // 캐시에 다시 쓰여 1회 비용이 두 배($0.84 → $1.70, 2026-10-08 실측)가 됐다. 새 대화로는 $1.16.
-// 기사가 드문 분야를 채우려는 것이라 게시 시점은 72시간까지 허용한다 (재탕은 Jev가 이력과 비교해 거른다).
-export function buildTopupPrompt(short, existing, nextNo, budget, cfg = config, recent = []) {
+// 기사가 드문 분야를 채우려는 것이라 게시 시점은 본 요청보다 하루 더 허용한다 (재탕은 Jev가 이력과 비교해 거른다).
+// existing은 이미 모은 후보 전부(재탕으로 빠진 것까지)라, 빠진 기사를 다시 골라 오지 않는다.
+export function buildTopupPrompt(short, existing, nextNo, budget, cfg = config, recent = [], maxAge = 72) {
   const scope = short
     .map((x) => {
       const c = cfg.categories.find((cat) => cat.key === x.key);
@@ -241,20 +246,13 @@ export function buildTopupPrompt(short, existing, nextNo, budget, cfg = config, 
 찾을 분야와 건수:
 ${scope}
 
-이미 고른 기사 (같은 사건은 넣지 않습니다):
+이미 모은 기사 (같은 사건은 넣지 않습니다):
 ${taken}
 
-${recentBlock(recent)}### ${nextNo}
-카테고리: ${short[0].key}
-헤드라인: 한국어 헤드라인 (60자 이내)
-요약: 핵심 내용 요약 (100~150자 한국어). 검색으로 확인한 사실만 쓰고, 기사에 있는 구체적 수치·고유명사를 포함하세요.
-출처: 출처 언론사명
-URL: 검색 결과에 나온 그 기사의 주소 그대로
-검색어: 원문 기사를 다시 찾을 수 있는 키워드 3~4개. 원문 기사 제목에 나오는 회사·제품·인물 같은 고유명사 위주로, 원문 기사의 언어 그대로 씁니다 (영어 기사면 영어).
-중요도: high
+${recentBlock(recent)}${itemFormat(nextNo, short[0].key)}
 
 규칙:
-- 게시 시점: 오늘(KST) 기준 최근 48시간 이내 기사를 우선하고, 모자라면 72시간 이내 기사로 채웁니다. 그보다 오래됐거나 게시 시점을 확인할 수 없는 기사는 넣지 않습니다.
+- 게시 시점: 오늘(KST) 기준 최근 ${maxAge - 24}시간 이내 기사를 우선하고, 모자라면 ${maxAge}시간 이내 기사로 채웁니다. 그보다 오래됐거나 게시 시점을 확인할 수 없는 기사는 넣지 않습니다.
 - URL은 검색 결과에 실제로 나온 개별 기사 주소만 씁니다. 홈페이지·섹션 페이지·추측한 주소는 쓰지 않습니다.
 - 출처는 처음 보도한 언론사나 회사·기관의 공식 발표를 우선하고, 여러 소식을 묶은 요약 페이지의 주소는 쓰지 않습니다.
 - 웹 검색은 최대 ${budget}회까지 쓸 수 있고, 한도를 넘기면 그 검색은 실패합니다.
@@ -263,77 +261,114 @@ URL: 검색 결과에 나온 그 기사의 주소 그대로
 - 찾지 못하면 찾은 만큼만 씁니다.${recentRule(recent)}`;
 }
 
-// 같은 항목이 두 번 나오면(보충 단계에서 반복 등) 앞의 것만 남긴다. 요약 페이지 주소는 여러 소식이
-// 공유하므로 주소가 아니라 헤드라인으로만 비교한다.
-function dedupeItems(items, isArticle) {
-  const seen = new Set();
-  return items.filter((it) => {
+// 같은 항목이 두 번 나오거나 이미 모은 후보(existing)와 겹치면 앞의 것만 남긴다. 요약 페이지 주소는
+// 여러 소식이 공유하므로 주소가 아니라 헤드라인으로만 비교한다.
+function dedupeItems(items, isArticle, existing = []) {
+  const keysOf = (it) => {
     const keys = [`h:${it.headline.replace(/\s+/g, "")}`];
     if (it.sourceVerified && isArticle(it.url)) keys.push(`u:${normalizeUrl(it.url)}`);
+    return keys;
+  };
+  const seen = new Set(existing.flatMap(keysOf));
+  return items.filter((it) => {
+    const keys = keysOf(it);
     if (keys.some((k) => seen.has(k))) return false;
     keys.forEach((k) => seen.add(k));
     return true;
   });
 }
 
-// Claude 호출 + 목록 파싱 + 출처 확인 (+ 모자란 분야 보충).
-// parseList는 fetch-news.mjs의 "### N" 파서, isArticle은 기사 주소 판별 함수를 받는다.
+// 안전 분류기가 요청을 거절하면 HTTP 200에 stop_reason "refusal"로 온다. 같은 요청은 또 거절되기 쉬워서
+// fetch-news.mjs가 바로 백업 모델로 넘기도록 표시해 둔다.
+function refusalError(msg) {
+  const e = new Error(`Claude가 요청을 거절했습니다 (stop_reason: refusal, ${msg.stop_details?.category || "사유 미상"})`);
+  e.refusal = true;
+  return e;
+}
+
+// 한 번의 요청(검색 루프 포함)을 끝까지 받는다. 서버 검색 루프가 pause_turn으로 멈추면 그대로 이어 보낸다.
+// 받은 응답은 responses에 쌓아, 중간에 실패해도 그때까지의 사용량을 비용에 넣을 수 있게 한다.
+async function converse(client, { model, prompt, maxUses, todayKst, responses, timeoutMin }) {
+  const conversation = [{ role: "user", content: `오늘은 ${todayKst} (KST)입니다.\n\n${prompt}` }];
+  const tool = { type: webSearchToolFor(), name: "web_search", max_uses: maxUses };
+  const signal = AbortSignal.timeout(timeoutMin * 60 * 1000);
+  for (let turn = 0; turn < MAX_CONTINUATIONS; turn++) {
+    const msg = await client.messages
+      .stream({
+        model,
+        max_tokens: 32000,
+        messages: conversation,
+        tools: [tool],
+        output_config: { effort: effortLevel() },
+        // 자동 캐싱: 검색 루프가 결과 뒤에 캐시 지점을 넣어, 반복마다 다시 읽는 앞부분이 캐시 읽기
+        // (Sonnet 5.5 기준 입력 단가의 5%)로 과금된다. 실측 입력 60만 토큰 중 41만이 캐시 읽기.
+        cache_control: { type: "ephemeral" },
+      }, { signal })
+      .finalMessage()
+      .catch((e) => {
+        // 사용량은 응답이 끝나야 알 수 있어, 끊은 요청의 비용은 원장에 들어가지 않는다
+        throw signal.aborted ? new Error(`Claude 응답이 ${timeoutMin}분 안에 끝나지 않아 중단했습니다 (이 요청의 비용은 집계에 빠짐)`) : e;
+      });
+    responses.push(msg);
+    conversation.push({ role: "assistant", content: msg.content });
+    if (msg.stop_reason !== "pause_turn") return;
+  }
+}
+
+// 응답들에서 항목을 뽑아 출처를 확인한다. 항목이 하나도 없으면 throw (거절이면 refusal 표시).
+function parseResponses(responses, { parseList, isArticle, existing = [] }) {
+  const last = responses.at(-1);
+  const refused = last?.stop_reason === "refusal";
+  const collected = collectResponse(responses);
+  if (!collected.text.trim()) {
+    throw refused ? refusalError(last) : new Error(`Claude 텍스트 응답 없음. stop_reason: ${last?.stop_reason}`);
+  }
+  let parsed;
+  try {
+    parsed = parseList(collected.text);
+  } catch (e) {
+    throw refused ? refusalError(last) : e;
+  }
+  verifyAgainstResults(parsed.items, collected);
+  for (const it of parsed.items) {
+    delete it._start;
+    delete it._end;
+  }
+  return { collected, items: dedupeItems(parsed.items, isArticle, existing) };
+}
+
+const countByCategory = (items) => {
+  const counts = {};
+  for (const it of items) counts[it.category] = (counts[it.category] || 0) + 1;
+  return Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(" · ") || "없음";
+};
+
+// 비용은 대부분 검색 결과를 캐시에 쓰는 토큰이라, 새 입력·출력만 보면 왜 비싼지 알 수 없다
+function formatUsage(usage, model, date) {
+  const usd = estimateUsd({ model, ...usage }, date);
+  return `토큰 새 입력 ${usage.input}·캐시 쓰기 ${usage.cacheWrite}·캐시 읽기 ${usage.cacheRead}·출력 ${usage.output}` +
+    (usd == null ? "" : ` (약 $${usd.toFixed(2)})`);
+}
+
+// 검색 한도를 어디에 썼는지 남긴다. 후보가 적은 날 원인을 찾고 검색 규칙을 고칠 근거가 된다
+function logQueries(label, queries) {
+  const qs = queries.filter(Boolean);
+  if (qs.length) console.log(`[fetch-news] ${label} 검색어 ${qs.length}개: ${qs.join(" | ")}`);
+}
+
+// Claude 호출 + 목록 파싱 + 출처 확인.
+// parseList는 fetch-news.mjs의 "### N" 파서, isArticle은 기사 주소 판별 함수, client는 테스트용(기본: 실제 API).
 // 반환 형태는 Gemini 경로와 같다: { items, chunkUris, finishReason, format }
-export async function fetchClaudeItems(model, want, { todayKst, parseList, isArticle = () => true, recent = [] }) {
+export async function fetchClaudeItems(model, want, { todayKst, parseList, isArticle = () => true, recent = [], client = null }) {
   const budget = searchBudget();
   const responses = [];
-
-  // 한 번의 요청(검색 루프 포함)을 끝까지 받는다. 서버 검색 루프가 pause_turn으로 멈추면 그대로 이어 보낸다.
-  async function converse(prompt, maxUses) {
-    const conversation = [{ role: "user", content: `오늘은 ${todayKst} (KST)입니다.\n\n${prompt}` }];
-    const tool = { type: webSearchToolFor(), name: "web_search", max_uses: maxUses };
-    for (let turn = 0; turn < MAX_CONTINUATIONS; turn++) {
-      const msg = await claudeClient().messages
-        .stream({
-          model,
-          max_tokens: 32000,
-          messages: conversation,
-          tools: [tool],
-          output_config: { effort: effortLevel() },
-          // 자동 캐싱: 검색 루프가 결과 뒤에 캐시 지점을 넣어, 반복마다 다시 읽는 앞부분이 캐시 읽기
-          // (Sonnet 5.5 기준 입력 단가의 5%)로 과금된다. 실측 입력 60만 토큰 중 41만이 캐시 읽기.
-          cache_control: { type: "ephemeral" },
-        })
-        .finalMessage();
-      responses.push(msg);
-      conversation.push({ role: "assistant", content: msg.content });
-      if (msg.stop_reason !== "pause_turn") return msg;
-    }
-    return responses[responses.length - 1];
-  }
-
-  function parseAll() {
-    const collected = collectResponse(responses);
-    if (!collected.text.trim()) {
-      throw new Error(`Claude 텍스트 응답 없음. stop_reason: ${responses.at(-1)?.stop_reason}`);
-    }
-    const parsed = parseList(collected.text);
-    verifyAgainstResults(parsed.items, collected);
-    for (const it of parsed.items) {
-      delete it._start;
-      delete it._end;
-    }
-    return { collected, items: dedupeItems(parsed.items, isArticle) };
-  }
-
   let result;
-  let topup = null;
   try {
-    await converse(buildClaudePrompt(config, want, budget, recent), budget);
-    result = parseAll();
-    const short = categoryShortfall(result.items, want, isArticle);
-    const extraBudget = topupBudget();
-    if (short.length && extraBudget > 0 && result.items.length > 0) {
-      const before = result.items.length;
-      await converse(buildTopupPrompt(short, result.items, before + 1, extraBudget, config, recent), extraBudget);
-      result = parseAll();
-      topup = { short, added: result.items.length - before };
-    }
+    await converse(client || await claudeClient(), {
+      model, prompt: buildClaudePrompt(config, want, budget, recent, freshnessHours(todayKst)),
+      maxUses: budget, todayKst, responses, timeoutMin: MAIN_TIMEOUT_MIN,
+    });
+    result = parseResponses(responses, { parseList, isArticle });
   } finally {
     // 실패한 시도라도 이미 받은 응답의 사용량은 비용에 넣는다
     if (responses.length) recordUsage({ provider: "anthropic", model, stage: "collect", ...sumUsage(responses) });
@@ -341,21 +376,52 @@ export async function fetchClaudeItems(model, want, { todayKst, parseList, isArt
 
   const { collected, items } = result;
   const usage = sumUsage(responses);
+  const finishReason = responses.at(-1)?.stop_reason || "unknown";
   const verified = items.filter((it) => it.sourceVerified).length;
   const fresh = items.filter((it) => it.ageHours != null && it.ageHours <= 48).length;
-  const counts = {};
-  for (const it of items) counts[it.category] = (counts[it.category] || 0) + 1;
   console.log(
     `[fetch-news] Claude ${model} (${webSearchToolFor()}, effort ${effortLevel()}): 검색 ${usage.searches}회` +
     `${collected.searchErrors.length ? ` (실패 ${collected.searchErrors.join(",")})` : ""}, 결과 URL ${collected.results.size}개 → ` +
-    `항목 ${items.length}개 (${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(" · ")}), ` +
-    `검색 결과로 확인된 주소 ${verified}개, 48시간 이내 ${fresh}개 | 토큰 입력 ${usage.input}·출력 ${usage.output}` +
-    (topup ? ` | 보충: ${topup.short.map((x) => `${x.key} ${x.need}`).join("·")}건 요청 → ${topup.added}건 추가` : "")
+    `항목 ${items.length}개 (${countByCategory(items)}), ` +
+    `검색 결과로 확인된 주소 ${verified}개, 48시간 이내 ${fresh}개 | ${formatUsage(usage, model, todayKst)}`
   );
-  return {
-    items,
-    chunkUris: [...collected.results.values()].map((r) => r.url),
-    finishReason: responses.at(-1)?.stop_reason || "unknown",
-    format: "list",
-  };
+  logQueries("본 요청", collected.queries);
+  if (finishReason === "refusal") {
+    console.log("[fetch-news] ⚠️ 응답이 중간에 거절로 끊겨, 그때까지 쓴 항목만 사용합니다");
+  }
+  return { items, chunkUris: [...collected.results.values()].map((r) => r.url), finishReason, format: "list" };
+}
+
+// 선별 뒤 모자란 분야만 더 찾는다. short: [{ key, need }], existing: 이미 모은 후보 전부.
+// 새 항목이 없으면 빈 목록을 돌려준다. API 오류는 그대로 throw (호출 측이 처음 선별한 목록으로 발송을 이어 간다).
+export async function fetchClaudeTopup(
+  model,
+  { short, existing, recent = [], budget = topupBudget(short.length) },
+  { todayKst, parseList, isArticle = () => true, client = null },
+) {
+  const responses = [];
+  try {
+    await converse(client || await claudeClient(), {
+      model,
+      prompt: buildTopupPrompt(short, existing, existing.length + 1, budget, config, recent, freshnessHours(todayKst) + 24),
+      maxUses: budget, todayKst, responses, timeoutMin: TOPUP_TIMEOUT_MIN,
+    });
+  } finally {
+    if (responses.length) recordUsage({ provider: "anthropic", model, stage: "topup", ...sumUsage(responses) });
+  }
+  const usage = sumUsage(responses);
+  let items = [];
+  let collected = { results: new Map(), queries: [], searchErrors: [] };
+  try {
+    ({ collected, items } = parseResponses(responses, { parseList, isArticle, existing }));
+  } catch (e) {
+    console.log(`[fetch-news] 보충: 새 항목 없음 (${e.message})`);
+  }
+  console.log(
+    `[fetch-news] 보충: ${short.map((x) => `${x.key} ${x.need}`).join("·")}건 요청 → ${items.length}건 추가 ` +
+    `(${countByCategory(items)}) | 검색 ${usage.searches}회` +
+    `${collected.searchErrors.length ? ` (실패 ${collected.searchErrors.join(",")})` : ""}, ${formatUsage(usage, model, todayKst)}`
+  );
+  logQueries("보충", collected.queries);
+  return { items, chunkUris: [...collected.results.values()].map((r) => r.url) };
 }

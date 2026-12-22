@@ -1,11 +1,11 @@
 // src/index.mjs
 // 메인 엔트리: 뉴스 수집 → 이메일 HTML 생성 → 발송
 
-import { fetchNews, FALLBACK_REASON_LABEL } from "./fetch-news.mjs";
+import { fetchNews, fetchTopup, FALLBACK_REASON_LABEL } from "./fetch-news.mjs";
 import { buildEmailHTML, buildEmailText, buildSubject } from "./email-template.mjs";
 import { sendEmail } from "./send-email.mjs";
 import { isJudgeEnabled, runShadowJudgments, formatShadowReport } from "./judge.mjs";
-import { selectItems, formatSelection } from "./select.mjs";
+import { judgeAndSelect, formatSelection } from "./select.mjs";
 import { loadHistory, appendHistory, previousHeadlines, recentHeadlines, todayKst } from "./history.mjs";
 import { isScheduledRun, alreadySent, scheduleDelay, minutesUntilSendAt } from "./schedule.mjs";
 import {
@@ -139,64 +139,85 @@ async function finalizeCost({ ledger, today, run, delay }) {
   }
 }
 
+const LINK_TAG = { grounded: "", direct: " (직접URL)", fallback: " ⚠️검색폴백" };
+
+// 후보 목록. 번호 형식을 발송 목록("01. [AI] …")과 다르게 두어 로그 파서가 헷갈리지 않게 한다.
+// 링크 상태를 함께 남겨 두면 "정상일 때 보통 몇 개가 살아남는지" 기준을 잡을 수 있다.
+function logCandidates(items, title = "", offset = 0) {
+  if (title) console.log(`${title} ${items.length}건`);
+  const no = (i) => `(c${String(offset + i + 1).padStart(2, "0")})`;
+  items.forEach((it, i) => {
+    console.log(`  ${no(i)} [${it.category}] ${it.headline}${LINK_TAG[it.linkStatus] ?? ""}`);
+  });
+  // 검색 대체 링크가 된 후보마다 사유, 기사로 인정하지 못한 주소, 메일에 들어갈 검색어를 남긴다.
+  // 같은 사유가 반복되면(예: 특정 사이트의 영상·섹션 페이지) 기사 판별 규칙을 손볼 근거가 된다.
+  const fallbacks = items.map((it, i) => ({ it, i })).filter(({ it }) => it.linkStatus === "fallback");
+  if (fallbacks.length === 0) return;
+  console.log(`[link] 검색 대체 링크 ${fallbacks.length}건 (사유 | 원래 주소 | 검색어)`);
+  for (const { it, i } of fallbacks) {
+    const f = it.linkFallback || {};
+    const label = FALLBACK_REASON_LABEL[f.reason] || f.reason || "사유 미상";
+    console.log(`  ${no(i)} ${label} | ${f.detail || "-"} | ${f.query || "-"}`);
+  }
+}
+
+// 이전 브리핑과 비교하는 판정 함수. 부를 때마다 판정 결과를 로그에, 사용량을 비용에 남긴다.
+function judgeWith(previous) {
+  return async (items) => {
+    const report = await runShadowJudgments(items, previous);
+    console.log(formatShadowReport(report));
+    recordUsage({
+      provider: "typesafe", model: report.model || "jev", stage: "judge",
+      input: report.usage?.input_tokens || 0, output: report.usage?.output_tokens || 0,
+    });
+    return report;
+  };
+}
+
 async function runBriefing({ today, history, ledger, run }) {
   // 1. 뉴스 수집 (fetchNews 내부에 자체 재시도+폴백이 있어 추가 래핑 불필요)
   //    Jev 선별이 켜져 있으면 목표보다 많이(config.candidates) 받아 재탕·중복을 뺀 자리를 채운다.
+  const shadow = isJudgeEnabled() && !JEV_SELECT; // 판정만 기록하고 메일은 수집 결과 그대로
   const active = isJudgeEnabled() && JEV_SELECT;
   const want = active ? config.candidates : config.total;
-  console.log(`📡 뉴스 수집 중... (모드: ${active ? "Jev 선별" : isJudgeEnabled() ? "Jev 섀도" : "수집 결과 그대로"})`);
-  // 최근 3번의 발송 헤드라인을 수집 요청에 넣어 같은 사건을 처음부터 덜 모으게 한다 (최종 재탕 판정은 Jev가 14일치로)
-  const news = await fetchNews({ want, recent: recentHeadlines(history, today) });
+  console.log(`📡 뉴스 수집 중... (모드: ${active ? "Jev 선별" : shadow ? "Jev 섀도" : "분야 배분만"})`);
+  // 최근 발송 헤드라인을 수집 요청에 넣어 같은 사건을 처음부터 덜 모으게 한다 (최종 재탕 판정은 Jev가 14일치로)
+  const recent = recentHeadlines(history, today);
+  const news = await fetchNews({ want, recent });
   run.model = news.model;
   console.log(
     `✓ ${news.items.length}개 후보 수집 완료 (모델: ${news.model}, ` +
     `실제 기사 링크 ${news.stats.real}/${news.stats.total}, 검색 폴백 ${news.stats.fallback})`
   );
-  // 후보 목록. 번호 형식을 발송 목록("01. [AI] …")과 다르게 두어 로그 파서가 헷갈리지 않게 한다.
-  // 링크 상태를 함께 남겨 두면 "정상일 때 보통 몇 개가 살아남는지" 기준을 잡을 수 있다.
-  const LINK_TAG = { grounded: "", direct: " (직접URL)", fallback: " ⚠️검색폴백" };
-  news.items.forEach((it, i) => {
-    console.log(`  (c${String(i + 1).padStart(2, "0")}) [${it.category}] ${it.headline}${LINK_TAG[it.linkStatus] ?? ""}`);
-  });
-  // 검색 대체 링크가 된 후보마다 사유, 기사로 인정하지 못한 주소, 메일에 들어갈 검색어를 남긴다.
-  // 같은 사유가 반복되면(예: 특정 사이트의 영상·섹션 페이지) 기사 판별 규칙을 손볼 근거가 된다.
-  const fallbacks = news.items.map((it, i) => ({ it, i })).filter(({ it }) => it.linkStatus === "fallback");
-  if (fallbacks.length > 0) {
-    console.log(`[link] 검색 대체 링크 ${fallbacks.length}건 (사유 | 원래 주소 | 검색어)`);
-    for (const { it, i } of fallbacks) {
-      const f = it.linkFallback || {};
-      const label = FALLBACK_REASON_LABEL[f.reason] || f.reason || "사유 미상";
-      console.log(`  (c${String(i + 1).padStart(2, "0")}) ${label} | ${f.detail || "-"} | ${f.query || "-"}`);
-    }
-  }
+  logCandidates(news.items);
   console.log("");
 
-  // 2. TypeSafe(Jev) 판정 → 선별. 판정 실패 시 기존 방식(앞에서 total건)으로 폴백해 발송은 지킨다.
+  // 2. TypeSafe(Jev) 판정 → 선별 → 모자란 분야 보충. 판정이나 보충이 실패해도 그때까지의 선별로 발송은 지킨다.
+  const judge = isJudgeEnabled() ? judgeWith(previousHeadlines(history, today)) : null;
+  if (!judge) console.log("[judge] TYPESAFE_API_KEY 없음 → 판정 없이 분야 배분만 맞춥니다");
+  else console.log(`🧪 TypeSafe 판정 중... (${shadow ? "섀도: 기록만" : "재탕·중복 제거 적용"})`);
   let report = null;
   let selection = null;
-  if (isJudgeEnabled()) {
-    console.log(`🧪 TypeSafe 판정 중... (${active ? "재탕·중복 제거 적용" : "섀도: 기록만"})`);
-    try {
-      report = await runShadowJudgments(news.items, previousHeadlines(history, today));
-      console.log(formatShadowReport(report));
-      recordUsage({
-        provider: "typesafe", model: report.model || "jev", stage: "judge",
-        input: report.usage?.input_tokens || 0, output: report.usage?.output_tokens || 0,
-      });
-    } catch (e) {
+  let topup = null;
+  if (shadow) {
+    report = await judge(news.items).catch((e) => {
       console.error(`[judge] 판정 실패 (메일 발송에는 영향 없음): ${e.message}`);
-    }
-  } else {
-    console.log("[judge] TYPESAFE_API_KEY 없음 → 판정 생략");
-  }
-
-  if (active && report) {
-    selection = selectItems(news.items, report, { total: config.total });
-    console.log(formatSelection(selection, news.items));
-    news.items = selection.selected;
-  } else if (news.items.length > config.total) {
-    console.log(`[select] ${active ? "판정 실패 → 폴백:" : "선별 비활성:"} 앞에서 ${config.total}건 사용`);
+      return null;
+    });
     news.items = news.items.slice(0, config.total);
+  } else {
+    const picked = await judgeAndSelect({
+      items: news.items,
+      judge,
+      topup: async (short, existing) => {
+        const extra = await fetchTopup({ model: news.model, short, existing, recent });
+        if (extra.length) logCandidates(extra, "추가 후보", existing.length);
+        return extra;
+      },
+    });
+    ({ report, selection, topup } = picked);
+    console.log(formatSelection(selection, picked.items));
+    news.items = selection.selected;
   }
 
   if (report) {
@@ -206,7 +227,8 @@ async function runBriefing({ today, history, ledger, run }) {
       const body = {
         date: today,
         ...report,
-        mode: active ? "active" : "shadow",
+        mode: shadow ? "shadow" : "active",
+        topup, // { short: [{ key, need }], added } | null
         selection: selection && {
           candidates: selection.candidates,
           removed: selection.removed,
@@ -229,6 +251,8 @@ async function runBriefing({ today, history, ledger, run }) {
     console.log(`  ${String(i + 1).padStart(2, "0")}. [${it.category}] ${it.headline}${LINK_TAG[it.linkStatus] ?? ""}`);
   });
   console.log("");
+  // 빈 메일이라도 보내면 이력에 "발송함"으로 남아 그날의 다음 예약 실행까지 건너뛴다. 실패로 끝내 다시 시도하게 한다
+  if (news.items.length === 0) throw new Error("실을 기사가 0건이라 메일을 보내지 않습니다");
 
   // 3. 이메일 구성. 푸터에 이번 실행까지의 API 비용(추정)과 월 환산을 싣는다.
   const preview = buildRunRecord({ date: today, trigger: process.env.GITHUB_EVENT_NAME, sent: !SKIP_EMAIL, model: news.model });
