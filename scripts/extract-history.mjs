@@ -12,10 +12,18 @@ import { dirname } from "node:path";
 
 const OUT = process.argv[2] || "backtest/days.json";
 const WORKFLOW = process.env.BACKTEST_WORKFLOW || "daily.yml";
-const LIMIT = process.env.BACKTEST_RUN_LIMIT || "400";
+// 예약이 하루 8번이라 로그가 남는 90일이면 실행이 700건을 넘는다 (400건이면 50일치에서 끊겼다)
+const LIMIT = process.env.BACKTEST_RUN_LIMIT || "1000";
 
 function gh(args) {
   return execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+}
+
+// 발송하지 않고 끝난 실행(오늘 이미 보낸 날의 나머지 예약)은 1분 안에 끝난다. 하루 대부분이 그런 실행이라
+// 로그를 받지 않고 건너뛴다. 2026-12-11~12-22 실행 100건 실측: 이미 보낸 날의 예약 실행은 최대 56초, 발송한 실행은 최소 83초.
+export function mayHaveSent(run) {
+  const sec = (Date.parse(run.updatedAt) - Date.parse(run.startedAt || run.createdAt)) / 1000;
+  return !Number.isFinite(sec) || sec >= 60;
 }
 
 // 로그 한 실행분에서 날짜·발송 여부·헤드라인 목록을 뽑는다 (export: 단위 테스트용)
@@ -52,13 +60,14 @@ export function parseRunLog(text, createdAt) {
 async function main() {
   const runs = JSON.parse(gh([
     "run", "list", "--workflow", WORKFLOW, "--limit", LIMIT,
-    "--json", "databaseId,createdAt,event,conclusion,status",
+    "--json", "databaseId,createdAt,startedAt,updatedAt,event,conclusion,status",
   ]));
-  console.log(`[extract] 실행 목록 ${runs.length}건`);
+  const candidates = runs.filter(mayHaveSent);
+  console.log(`[extract] 실행 목록 ${runs.length}건 중 발송했을 만한 ${candidates.length}건의 로그를 읽습니다`);
 
   const byDate = new Map();
   let parsed = 0, skipped = 0;
-  for (const run of runs) {
+  for (const run of candidates) {
     if (run.status !== "completed" || run.conclusion !== "success") { skipped++; continue; }
     let text;
     try {

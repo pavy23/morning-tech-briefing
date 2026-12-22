@@ -1,9 +1,10 @@
 // src/judge.mjs
-// TypeSafe(Jev) 섀도 판정: 수집된 뉴스에 대해 코드로는 못 하는 "의미 판단"을 묻고
-// 결과를 리포트로만 남긴다. 이 단계는 메일 내용을 바꾸지 않는다(섀도 모드).
+// TypeSafe(Jev) 판정: 수집된 뉴스에 대해 코드로는 못 하는 "의미 판단"을 묻는다. 메일 내용은 바꾸지 않고
+// 확률만 돌려준다. 무엇을 뺄지는 select.mjs가 이 결과로 정한다 (JEV_SELECT=shadow면 기록만 하고 선별하지 않음).
+// "shadow"라는 이름은 선별을 켜기 전 기록만 하던 때의 것으로, 로그 표시([shadow])를 백테스트 도구가 읽어서 그대로 둔다.
 //
 // 판정 4종
-//   1. 같은 날 중복   : 후보 쌍마다 "같은 사건인가" (Noul)      → 한 요청에 45개 질문
+//   1. 같은 날 중복   : 후보 쌍마다 "같은 사건인가" (Noul)      → 후보 20건이면 질문 190개 (요청당 190개까지)
 //   2. 전날 재탕      : "이전 브리핑에 이미 나온 사건인가" (Noul) → 항목별 요청
 //   3. 독자 관련도    : 독자 프로필 기준 중요도 0~3 (Score)      → 항목별 요청
 //   4. 카테고리 재분류: AI/XR/우주/로봇 중 택1 (Choice)          → 3과 같은 요청
@@ -91,29 +92,31 @@ function candidateView(it) {
   return v;
 }
 
-// 1. 같은 날 중복: 한 요청, 쌍별 Noul
+// 한 요청에 담는 쌍 질문 수. 후보 20건(쌍 190개)까지는 한 요청으로 보내 온 실적이 있고, 보충으로 후보가 늘면 나눠 보낸다
+export const MAX_PAIRS_PER_REQUEST = 190;
+
+// 1. 같은 날 중복: 쌍별 Noul (쌍이 많으면 여러 요청으로 나눔)
 async function judgeDuplicates(client, items) {
-  if (items.length < 2) return { pairs: [], usage: null };
   const candidates = items.map((it, index) => ({ index, headline: it.headline, summary: it.summary }));
-  const questions = {};
-  for (let i = 0; i < candidates.length; i++) {
-    for (let j = i + 1; j < candidates.length; j++) {
-      questions[`same_${i}_${j}`] = noul(
-        {
-          question: `Do \`candidates[${i}]\` and \`candidates[${j}]\` report the same underlying news event?`,
-          rule: SAME_EVENT_RULE,
-        },
-        { true: SAME_EVENT_RULE.same_event, false: SAME_EVENT_RULE.not_same_event }
-      );
-    }
-  }
-  const res = await client.systemOne({ state: { candidates }, questions });
-  const pairs = [];
-  for (const [key, ans] of Object.entries(res.answers)) {
+  const all = [];
+  for (let i = 0; i < candidates.length; i++) for (let j = i + 1; j < candidates.length; j++) all.push([i, j]);
+  const chunks = [];
+  for (let k = 0; k < all.length; k += MAX_PAIRS_PER_REQUEST) chunks.push(all.slice(k, k + MAX_PAIRS_PER_REQUEST));
+  const responses = await Promise.all(chunks.map((chunk) => client.systemOne({
+    state: { candidates },
+    questions: Object.fromEntries(chunk.map(([i, j]) => [`same_${i}_${j}`, noul(
+      {
+        question: `Do \`candidates[${i}]\` and \`candidates[${j}]\` report the same underlying news event?`,
+        rule: SAME_EVENT_RULE,
+      },
+      { true: SAME_EVENT_RULE.same_event, false: SAME_EVENT_RULE.not_same_event }
+    )])),
+  })));
+  const pairs = responses.flatMap((res) => Object.entries(res.answers).map(([key, ans]) => {
     const [, i, j] = key.split("_").map(Number);
-    pairs.push({ i, j, prob: ans.noul });
-  }
-  return { pairs, usage: res.usage, model: res.model };
+    return { i, j, prob: ans.noul };
+  }));
+  return { pairs, usages: responses.map((r) => r.usage), model: responses[0]?.model };
 }
 
 // 3+4. 독자 관련도 + 카테고리: 항목별 한 요청 (state는 후보 하나만)
@@ -194,7 +197,7 @@ export async function runShadowJudgments(items, previous, { fetch: fetchImpl } =
     usage.input_tokens += u.input_tokens || 0;
     usage.output_tokens += u.output_tokens || 0;
   };
-  addUsage(dup.usage);
+  dup.usages.forEach(addUsage);
   perItem.forEach((r) => addUsage(r.usage));
   repeats.forEach((r) => addUsage(r?.usage));
 

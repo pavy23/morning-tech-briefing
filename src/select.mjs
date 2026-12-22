@@ -1,10 +1,12 @@
 // src/select.mjs
 // Jev 판정 결과로 후보를 실제 선별한다: 재탕 제거 → 같은 날 중복 제거 → 카테고리 배분대로 채움.
-// 순서는 입력 순서(Gemini 중요도 → 원래 순)를 유지한다. 관련도 정렬은 아직 적용하지 않는다
+// 그 뒤에도 배분을 못 채운 분야가 있으면 그 분야만 더 찾아 한 번 더 선별한다(judgeAndSelect).
+// 순서는 입력 순서(모델이 매긴 중요도 → 원래 순)를 유지한다. 관련도 정렬은 아직 적용하지 않는다
 // (백테스트로 재탕·중복은 검증됐고, 관련도는 독자 채점 뒤에 켠다).
 
 import { config, quotasFor } from "./config.mjs";
 import { REPEAT_THRESHOLD, DUP_THRESHOLD } from "./judge.mjs";
+import { sortByImportance } from "./items.mjs";
 
 // items: 후보 배열 (report.items와 같은 인덱스), report: runShadowJudgments 결과
 export function selectItems(items, report, {
@@ -69,6 +71,55 @@ export function selectItems(items, report, {
     counts: byCat,
     candidates: n,
   };
+}
+
+// 선별 결과가 카테고리 배분보다 모자란 분야와 더 찾을 건수. 찾은 것이 재탕일 수 있어 하나씩 더 부른다.
+// 배분 합계가 total이라, 어느 분야도 모자라지 않으면 전체 건수도 모자라지 않는다.
+export function selectionShortfall(selection, total = config.total) {
+  return quotasFor(total)
+    .map((q) => ({ key: q.key, need: q.count - (selection.counts[q.key] || 0) }))
+    .filter((x) => x.need > 0)
+    .map((x) => ({ key: x.key, need: x.need + 1 }));
+}
+
+// 판정 → 선별 → (모자란 분야가 있으면) 그 분야만 더 찾아 후보에 더하고 판정·선별을 한 번 더 한다.
+// 보충을 선별 뒤에 하는 이유: 예전에는 재탕을 빼기 전에 보충할지 정해서, 그 뒤 재탕으로 빠진 자리를 채우지 못했다.
+// 2026-11-21~12-22 발송 32일 중 10일이 건수나 분야가 모자란 채 나갔다 (12-07은 후보 13건 중 5건이 재탕으로 빠져
+// 8건, XR·우주 0건).
+//   judge(items) → 판정 리포트 (실패하면 throw), topup(short, items) → 새 후보 배열. 없으면 null.
+// 판정·보충이 실패해도 throw하지 않고 그때까지의 가장 나은 선별을 돌려준다. 발송을 막지 않기 위해서다.
+export async function judgeAndSelect({ items, total = config.total, judge = null, topup = null }) {
+  let report = null;
+  if (judge) {
+    try {
+      report = await judge(items);
+    } catch (e) {
+      console.error(`[judge] 판정 실패 → 재탕·중복은 걸러지지 않지만 분야 배분은 지켜 선별합니다: ${e.message}`);
+    }
+  }
+  const first = { items, report, selection: selectItems(items, report, { total }), topup: null };
+  const short = selectionShortfall(first.selection, total);
+  if (!topup || short.length === 0) return first;
+
+  console.log(`[select] 모자란 분야: ${short.map((x) => `${x.key} ${x.need - 1}`).join("·")}건 → 그 분야만 더 찾습니다`);
+  try {
+    const extra = await topup(short, items);
+    if (extra.length === 0) return first;
+    const merged = sortByImportance([...items, ...extra]);
+    const mergedReport = judge && await judge(merged).catch((e) => {
+      if (report) throw e; // 처음 판정은 됐으니, 재탕을 거르지 못한 목록보다 처음 선별이 낫다
+      return null;
+    });
+    return {
+      items: merged,
+      report: mergedReport,
+      selection: selectItems(merged, mergedReport, { total }),
+      topup: { short, added: extra.length },
+    };
+  } catch (e) {
+    console.error(`[select] 보충 실패 → 처음 선별한 ${first.selection.selected.length}건으로 진행합니다: ${e.message}`);
+    return first;
+  }
 }
 
 // 콘솔 한 줄 요약 + 제거 목록

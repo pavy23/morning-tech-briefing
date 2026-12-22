@@ -49,7 +49,9 @@ export function previousHeadlines(days, today) {
 // 수집 요청에 넣는 "최근 발송 헤드라인": 오늘을 뺀 마지막 RECENT_DAYS번의 발송분 (오래된 날 → 최근 날).
 // 수집 단계에서 같은 사건을 다시 고르지 않게 해 후보를 아낀다 (2026-11-08: 후보 19건 중 9건이 재탕으로 빠져
 // 남는 후보가 0건). 재탕을 최종으로 거르는 일은 여전히 Jev가 14일치 전체와 비교해 한다.
-export const RECENT_DAYS = 3;
+// 3번이면 모자란다: 2026-11-21~12-22에 재탕으로 빠진 43건 중 가장 닮은 이전 기사가 3번 안에 있던 것은 7건뿐이고
+// 21건은 4~7번 전이었다. 7번(약 70건)으로 늘려도 요청 1회에 1센트쯤 더 드는 정도다 (추정).
+export const RECENT_DAYS = 7;
 export function recentHeadlines(days, today, n = RECENT_DAYS) {
   return [...days]
     .filter((d) => d.date !== today)

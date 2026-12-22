@@ -2,8 +2,9 @@
 // briefing.config.json에 정의된 주제의 뉴스를 웹 검색으로 수집한다.
 // MODEL이 claude-*이면 Claude + 웹 검색 도구(claude-news.mjs), 아니면 Gemini + Google Search grounding.
 
-import { config, categoryKeys, defaultCategory, normalizeCategory, quotasFor } from "./config.mjs";
-import { isClaudeModel, hasClaudeCredentials, fetchClaudeItems } from "./claude-news.mjs";
+import { config, quotasFor } from "./config.mjs";
+import { normalizeCategories, sortByImportance } from "./items.mjs";
+import { isClaudeModel, hasClaudeCredentials, fetchClaudeItems, fetchClaudeTopup, topupBudget } from "./claude-news.mjs";
 import { recordUsage } from "./cost.mjs";
 import { MAX_AGE_HOURS, dateFromHtml, dateFromUrl, parseLooseDate } from "./article-date.mjs";
 import { recentBlock, recentRule } from "./history.mjs";
@@ -121,8 +122,8 @@ ${recentBlock(recent)}### 1
 }
 
 // "### N" 블록을 항목으로 파싱. 각 항목의 원문 내 위치(start/end)를 함께 돌려주어
-// groundingSupports의 문장 위치와 대조할 수 있게 한다.
-function parseNewsList(raw) {
+// groundingSupports의 문장 위치와 대조할 수 있게 한다. (export: 테스트용)
+export function parseNewsList(raw) {
   const text = String(raw || "");
   const re = /^\s*#{1,4}\s*(\d+)\s*[.)]?\s*$/gm;
   const heads = [];
@@ -455,20 +456,24 @@ export function minGroundedLinks(want) {
   if (raw !== "" && Number.isFinite(Number(raw))) return Math.max(0, Number(raw));
   return Math.max(3, Math.ceil(want * MIN_GROUNDED_RATIO));
 }
-// 항목 수 부족·그라운딩 누락·일시 오류(503 등)를 합쳐 최대 시도 횟수
+// 항목 수 부족·그라운딩 누락·오류를 합쳐 최대 시도 횟수
 const MAX_FETCH_ATTEMPTS = 6;
-// 기본 모델에서 일시 오류가 이 횟수만큼 누적되면 백업 모델로 전환.
+// 기본 모델이 이 횟수만큼 실패하면(일시 오류든 응답 파싱 실패든) 백업 모델로 전환.
 // 503 "high demand"는 보통 수십 초~수 분이면 풀리므로, 2회·10초 만에 넘기던 것을
 // 3회·약 1분(20초→40초 대기) 뒤로 늦춘다. 2026-09-24처럼 약한 모델이 반쪽 결과를 내는 것을 줄인다.
 const FALLBACK_AFTER = 3;
+// 응답은 왔지만 품질이 나쁜 경우(항목 부족·근거 부족) 다시 모으는 횟수 상한. Claude 수집은 1회 약 $0.9라
+// 6번까지 되풀이하면 하루 $5가 넘을 수 있고, 두 번 더 해도 나쁘면 더 해도 비슷하다. Gemini는 1회 $0.05라 그대로 둔다.
+const MAX_QUALITY_RETRIES = { claude: 2, other: MAX_FETCH_ATTEMPTS };
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 오류의 HTTP 상태. Anthropic SDK 오류는 status 속성, Gemini 호출은 "Gemini API 503: ..." 메시지에 있다.
 function errorStatus(err) {
   const s = Number(err?.status);
   if (Number.isFinite(s) && s > 0) return s;
-  const m = String(err?.message || "").match(/\b([45]\d\d)\b/);
+  // 메시지에 섞인 다른 숫자(응답 조각의 토큰 수 등)를 상태 코드로 읽지 않게 "API NNN" 자리만 본다
+  const m = String(err?.message || "").match(/\bAPI (\d{3})\b/);
   return m ? Number(m[1]) : 0;
 }
 // 재시도하면 풀릴 가능성이 있는 일시적 오류(429 rate limit, 5xx 과부하, Anthropic 529 overloaded, 연결 끊김)
@@ -526,6 +531,8 @@ async function fetchGeminiItems(apiKey, model, want, todayKst, recent = []) {
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
     {
       method: "POST",
+      // 보통 1분 안에 온다. 응답 없이 매달려 발송 작업 시간(25분)을 다 쓰지 않게 끊는다
+      signal: AbortSignal.timeout(4 * 60 * 1000),
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": apiKey,
@@ -616,7 +623,9 @@ async function fetchGeminiItems(apiKey, model, want, todayKst, recent = []) {
 
 // want: 모델에 요청할 건수 (기본 config.total). 선별 단계가 있으면 config.candidates를 넘긴다.
 // recent: 최근 발송 헤드라인 [{ date, category, headline }] — 수집 요청에 넣어 같은 사건을 다시 고르지 않게 한다
-export async function fetchNews({ want = config.total, recent = [] } = {}) {
+// deps: 테스트용 대체 함수 (기본: 실제 API 호출·링크 확인·대기)
+export async function fetchNews({ want = config.total, recent = [], deps = {} } = {}) {
+  const { fetchRaw = fetchRawItems, resolveLinks = resolveAllLinks, dropStale = dropStaleItems, sleep = wait } = deps;
   // 백업 모델은 인증 정보가 있을 때만 쓴다 (예: Claude 기본 + GEMINI_API_KEY 있음 → Gemini로 넘김)
   let fallbackBroken = false; // 백업 모델 자체가 실패(잘못된 ID, 할당량 0 등)하면 기본 모델로 복귀
   const fallbackUsable = () =>
@@ -633,11 +642,13 @@ export async function fetchNews({ want = config.total, recent = [] } = {}) {
   // 여기서 직접 잡아야 한다. 링크 변환은 시도마다 수행해 판정 근거로 쓴다.
   let best = null;
   let lastErr = null;
-  let transientFails = 0; // 기본 모델의 누적 일시 오류 수
+  let primaryFails = 0; // 기본 모델의 누적 실패 수 (일시 오류와 응답 파싱 실패 모두)
   let primaryBroken = false; // 기본 모델의 설정 오류(인증·권한·모델 ID) → 남은 시도는 백업 모델로
+  let primaryRefused = false; // 기본 모델이 요청을 거절함 → 같은 요청은 또 거절되기 쉬워 백업 모델을 먼저 쓴다
+  let poorResults = 0; // 응답은 왔지만 품질이 나빴던 횟수
   for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
-    // 기본 모델이 일시 오류로 거듭 막히거나 설정 오류로 못 쓰면 백업 모델로 전환해 발송 누락을 막는다.
-    const useFallback = fallbackUsable() && (primaryBroken || transientFails >= FALLBACK_AFTER);
+    // 기본 모델이 거듭 실패하거나 못 쓰게 되면 백업 모델로 전환해 발송 누락을 막는다.
+    const useFallback = fallbackUsable() && (primaryBroken || primaryRefused || primaryFails >= FALLBACK_AFTER);
     if (primaryBroken && !useFallback) break; // 기본 모델은 고장, 백업도 없음 → 같은 오류만 반복된다
     const model = useFallback ? FALLBACK_MODEL : MODEL;
     // lite 백업 모델은 출력이 잘리기 쉽고(2026-09-24: 9건에서 MAX_TOKENS) 그라운딩도 약하므로
@@ -646,12 +657,12 @@ export async function fetchNews({ want = config.total, recent = [] } = {}) {
     const minGrounded = minGroundedLinks(askFor);
     let waitMs = 0;
     try {
-      const r = await fetchRawItems(model, askFor, recent);
+      const r = await fetchRaw(model, askFor, recent);
       // 링크를 실제 기사 URL로 변환·검증 (만료/404/톱페이지 방지) + 품질 집계
-      r.stats = await resolveAllLinks(r.items, r.chunkUris);
+      r.stats = await resolveLinks(r.items, r.chunkUris);
       // Gemini는 게시일을 따로 확인해 오래된 기사를 빼고 다시 집계한다. 많이 빠지면 아래 기준에 걸려 재수집된다.
       if (!isClaudeModel(model)) {
-        const { sources, dropped } = await dropStaleItems(r.items);
+        const { sources, dropped } = await dropStale(r.items);
         r.stats = linkStats(r.items);
         console.log(
           `[date] 게시일 확인: 페이지 ${sources.page} · 주소 ${sources.url} · 모델 ${sources.model} · 모름 ${sources.unknown}` +
@@ -697,18 +708,30 @@ export async function fetchNews({ want = config.total, recent = [] } = {}) {
           `검색 근거 누락(환각 배치) 의심 → 재시도 ${attempt}/${MAX_FETCH_ATTEMPTS}`
         );
       }
+      poorResults++;
+      const maxRetries = isClaudeModel(model) ? MAX_QUALITY_RETRIES.claude : MAX_QUALITY_RETRIES.other;
+      if (poorResults > maxRetries) {
+        console.error(`[fetch-news] 품질이 나쁜 결과가 ${poorResults}번 나와, 더 모으지 않고 가장 나은 결과를 씁니다`);
+        break;
+      }
       waitMs = backoffMs(attempt);
     } catch (e) {
       lastErr = e;
       if (useFallback) {
         // 백업 모델이 실패하면 남은 시도는 기본 모델로 (모델 ID 오류·할당량 0 등은 재시도해도 같다)
         fallbackBroken = true;
+        primaryRefused = false;
         console.error(
           `[fetch-news] 백업 모델 ${model} 호출 실패: ${e.message} → ` +
           `${primaryBroken ? "기본 모델도 쓸 수 없어 중단" : `기본 모델 ${MODEL}로 복귀`} ` +
           `(재시도 ${attempt}/${MAX_FETCH_ATTEMPTS})`
         );
-        waitMs = primaryBroken ? 0 : transientBackoffMs(Math.max(1, transientFails));
+        waitMs = primaryBroken ? 0 : transientBackoffMs(Math.max(1, primaryFails));
+      } else if (e.refusal && fallbackUsable()) {
+        primaryRefused = true;
+        console.error(
+          `[fetch-news] ${e.message} → 백업 모델 ${FALLBACK_MODEL}로 전환 (재시도 ${attempt}/${MAX_FETCH_ATTEMPTS})`
+        );
       } else if (isFatal(e)) {
         primaryBroken = true;
         console.error(
@@ -716,20 +739,18 @@ export async function fetchNews({ want = config.total, recent = [] } = {}) {
           `${fallbackUsable() ? `백업 모델 ${FALLBACK_MODEL}로 전환` : "백업 모델이 없어 중단"} ` +
           `(재시도 ${attempt}/${MAX_FETCH_ATTEMPTS})`
         );
-      } else if (isTransient(e)) {
-        transientFails++;
+      } else {
+        // 일시 오류뿐 아니라 응답 파싱 실패도 센다. 예전에는 일시 오류만 세어, 형식이 깨진 응답이 이어지면
+        // 백업 모델로 넘기지 않고 같은 모델만 6번 불러 메일이 아예 나가지 않을 수 있었다.
+        primaryFails++;
+        const transient = isTransient(e);
         console.error(
           `[fetch-news] ${model} 호출 실패: ${e.message} (재시도 ${attempt}/${MAX_FETCH_ATTEMPTS}, ` +
-          `일시 오류 ${transientFails}/${FALLBACK_AFTER}회 — 이후 백업 모델 전환)`
+          `실패 ${primaryFails}/${FALLBACK_AFTER}회 — 이후 백업 모델 전환)`
         );
         // 다음 시도가 백업 모델이면 기다릴 이유가 없다 (다른 모델의 용량)
-        const switching = transientFails >= FALLBACK_AFTER && fallbackUsable();
-        waitMs = switching ? 0 : transientBackoffMs(transientFails);
-      } else {
-        console.error(
-          `[fetch-news] ${model} 호출 실패: ${e.message} (재시도 ${attempt}/${MAX_FETCH_ATTEMPTS})`
-        );
-        waitMs = backoffMs(attempt);
+        const switching = primaryFails >= FALLBACK_AFTER && fallbackUsable();
+        waitMs = switching ? 0 : transient ? transientBackoffMs(primaryFails) : backoffMs(attempt);
       }
     }
     if (attempt < MAX_FETCH_ATTEMPTS && waitMs > 0) {
@@ -749,22 +770,25 @@ export async function fetchNews({ want = config.total, recent = [] } = {}) {
     );
   }
 
-  // 카테고리를 설정의 key로 정규화. 설정에 없는 값이면 첫 카테고리로 대체하고 로그를 남긴다.
-  for (const it of best.items) {
-    const key = normalizeCategory(it.category);
-    if (key) {
-      it.category = key;
-    } else {
-      console.error(`[fetch-news] 설정에 없는 카테고리 "${it.category}" → "${defaultCategory.key}"로 대체 (허용: ${categoryKeys.join(", ")})`);
-      it.category = defaultCategory.key;
-    }
-  }
+  normalizeCategories(best.items);
+  return { items: sortByImportance(best.items), fetchedAt: new Date(), stats: best.stats, model: best.model };
+}
 
-  // importance 순 정렬
-  const order = { high: 0, medium: 1 };
-  best.items.sort((a, b) => (order[a.importance] ?? 1) - (order[b.importance] ?? 1));
-
-  return { items: best.items, fetchedAt: new Date(), stats: best.stats, model: best.model };
+// 선별 뒤 모자란 분야만 더 찾는다. Claude 수집일 때만 (Gemini 백업으로 모은 날과 NEWS_TOPUP_SEARCHES=0이면 건너뜀).
+// short: [{ key, need }], existing: 이미 모은 후보 전부. 링크 확인·카테고리 정리까지 마친 새 후보를 돌려준다.
+export async function fetchTopup({ model = MODEL, short, existing, recent = [], deps = {} }) {
+  const { claudeTopup = fetchClaudeTopup, resolveLinks = resolveAllLinks } = deps;
+  const budget = topupBudget(short.length);
+  if (!isClaudeModel(model) || budget <= 0) return [];
+  const todayKst = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Seoul" });
+  const { items, chunkUris } = await claudeTopup(
+    model,
+    { short, existing, recent, budget },
+    { todayKst, parseList: parseNewsList, isArticle: isLikelyArticle },
+  );
+  await resolveLinks(items, chunkUris);
+  normalizeCategories(items);
+  return sortByImportance(items);
 }
 
 // 시도 결과 비교: 실제 기사 링크가 많은 쪽 → 같으면 항목이 많은 쪽

@@ -22,6 +22,8 @@ export const costAlertUsd = () => {
 //  Gemini 3.6 Flash: 2026-12-31까지 도입가 $0.75/$3.75, 2027-01-01부터 $1.50/$7.50 (thinking 토큰은 출력 요율).
 //  TypeSafe Jev: 입력 $0.042, 출력 무료 (README 비용 표).
 const PRICES = {
+  // Sonnet 5.6은 5.5와 단가가 같다 (2026-12-10 기준 가격표)
+  "claude-sonnet-5-6": () => ({ input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50 }),
   "claude-sonnet-5-5": () => ({ input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50 }),
   "claude-opus-5-5": () => ({ input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5 }),
   "claude-haiku-5-5": (_date, u) => (u.input + u.cacheRead + u.cacheWrite > 100_000
@@ -131,15 +133,18 @@ export function isOverBudget(overview) {
 
 // GitHub Actions 실행 요약(마크다운) — 항목별 토큰·검색·비용 표
 export function formatCostSummary(record, overview) {
+  // 웹 검색 수집은 비용 대부분이 검색 결과를 캐시에 쓰는 토큰이라, 캐시 칸이 없으면 왜 비싼지 보이지 않는다
+  const n = (v) => (v ?? 0).toLocaleString("en-US");
   const rows = record.entries.map((e) =>
-    `| ${e.stage || "-"} | ${e.model} | ${e.input ?? 0} | ${e.output ?? 0} | ${e.searches ?? 0} | ${e.usd == null ? "단가 미등록" : usd(e.usd)} |`);
+    `| ${e.stage || "-"} | ${e.model} | ${n(e.input)} | ${n(e.cacheWrite)} | ${n(e.cacheRead)} | ${n(e.output)} | ${e.searches ?? 0} | ` +
+    `${e.usd == null ? "단가 미등록" : usd(e.usd)} |`);
   return [
     "### API 비용 (추정)",
     "",
-    "| 단계 | 모델 | 입력 토큰 | 출력 토큰 | 웹 검색 | 비용 |",
-    "|---|---|---:|---:|---:|---:|",
+    "| 단계 | 모델 | 새 입력 토큰 | 캐시 쓰기 | 캐시 읽기 | 출력 토큰 | 웹 검색 | 비용 |",
+    "|---|---|---:|---:|---:|---:|---:|---:|",
     ...rows,
-    `| **합계** | | | | | **${usd(record.total)}** |`,
+    `| **합계** | | | | | | | **${usd(record.total)}** |`,
     "",
     `- ${overview.month} 누적: ${usd(overview.monthToDate)}`,
     overview.monthlyRunRate == null
