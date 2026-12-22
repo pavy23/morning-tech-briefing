@@ -1,4 +1,4 @@
-# PR마다, 그리고 main에 들어올 때 scripts/check.sh를 돌린다 (클라우드 세션의 Stop 훅과 같은 검사).
+# PR마다, 그리고 main에 들어올 때 scripts/check.sh(클라우드 세션의 Stop 훅과 같은 검사)와 전체 흐름 테스트를 돌린다.
 # 시크릿은 일부러 넘기지 않는다. 이 저장소에 올린 브랜치의 PR에서도 저장소 시크릿이 열리기 때문이다.
 # 브랜치 보호에서 필수 검사로 고를 이름은 이 작업의 이름 "check"다. 조건(if)을 걸지 않는다: 건너뛴 작업도 통과로 친다.
 name: check
@@ -20,4 +20,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+      # 설치 전에 돌린다. 새 클라우드 세션의 Stop 훅은 npm 설치가 안 된 곳에서 이 스크립트를 돌리므로, 설치 없이도 통과해야 한다
       - run: bash scripts/check.sh
+      # 발송 코드를 실제 SDK로 통째로 돌려 보는 테스트는 설치한 뒤에만 돈다 (외부 API는 로컬 가짜 서버라 키가 필요 없다)
+      - run: npm ci
+      - run: node --test test/pipeline.test.mjs

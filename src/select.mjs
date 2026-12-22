@@ -82,12 +82,19 @@ export function selectionShortfall(selection, total = config.total) {
     .map((x) => ({ key: x.key, need: x.need + 1 }));
 }
 
+// a가 b보다 건수가 적거나, 건수는 같아도 분야 배분을 덜 채웠는지
+function isWorse(a, b, total) {
+  const empty = (sel) => selectionShortfall(sel, total).reduce((n, x) => n + x.need - 1, 0);
+  return a.selected.length < b.selected.length ||
+    (a.selected.length === b.selected.length && empty(a) > empty(b));
+}
+
 // 판정 → 선별 → (모자란 분야가 있으면) 그 분야만 더 찾아 후보에 더하고 판정·선별을 한 번 더 한다.
 // 보충을 선별 뒤에 하는 이유: 예전에는 재탕을 빼기 전에 보충할지 정해서, 그 뒤 재탕으로 빠진 자리를 채우지 못했다.
 // 2026-11-21~12-22 발송 32일 중 10일이 건수나 분야가 모자란 채 나갔다 (12-07은 후보 13건 중 5건이 재탕으로 빠져
 // 8건, XR·우주 0건).
 //   judge(items) → 판정 리포트 (실패하면 throw), topup(short, items) → 새 후보 배열. 없으면 null.
-// 판정·보충이 실패해도 throw하지 않고 그때까지의 가장 나은 선별을 돌려준다. 발송을 막지 않기 위해서다.
+// 판정·보충이 실패하거나 보충 뒤 오히려 줄어도, throw하지 않고 그때까지의 가장 나은 선별을 돌려준다. 발송을 막지 않기 위해서다.
 export async function judgeAndSelect({ items, total = config.total, judge = null, topup = null }) {
   let report = null;
   if (judge) {
@@ -105,17 +112,22 @@ export async function judgeAndSelect({ items, total = config.total, judge = null
   try {
     const extra = await topup(short, items);
     if (extra.length === 0) return first;
-    const merged = sortByImportance([...items, ...extra]);
+    // 새 후보는 뒤에 붙인다. 같은 사건이면 먼저 모은 기사가 남아, 새 기사 하나가 이미 고른 기사 둘을 밀어내지 않는다
+    const merged = [...items, ...extra];
     const mergedReport = judge && await judge(merged).catch((e) => {
       if (report) throw e; // 처음 판정은 됐으니, 재탕을 거르지 못한 목록보다 처음 선별이 낫다
       return null;
     });
-    return {
-      items: merged,
-      report: mergedReport,
-      selection: selectItems(merged, mergedReport, { total }),
-      topup: { short, added: extra.length },
-    };
+    const selection = selectItems(merged, mergedReport, { total });
+    selection.selected = sortByImportance(selection.selected); // 뒤에 붙인 기사도 메일에는 중요도 순으로 싣는다
+    const added = { short, added: extra.length };
+    // 판정 확률은 부를 때마다 조금씩 달라(±0.02), 기준 바로 아래 있던 기사가 이번에는 재탕으로 빠질 수 있다.
+    // 처음 판정이 실패했다면 줄어든 것은 재탕을 이제야 뺐기 때문이니 새 선별을 쓴다
+    if (report && isWorse(selection, first.selection, total)) {
+      console.log(`[select] 보충 뒤 선별이 ${selection.selected.length}건으로 오히려 줄어, 처음 선별한 ${first.selection.selected.length}건으로 진행합니다`);
+      return { ...first, topup: added };
+    }
+    return { items: merged, report: mergedReport, selection, topup: added };
   } catch (e) {
     console.error(`[select] 보충 실패 → 처음 선별한 ${first.selection.selected.length}건으로 진행합니다: ${e.message}`);
     return first;

@@ -4,7 +4,6 @@
 // Gemini 그라운딩과 달리 검색 결과에 발행처의 실제 기사 주소와 page_age(페이지 갱신 시점)가
 // 그대로 오므로, 모델이 쓴 URL을 검색 결과 목록과 대조해 "검색으로 확인된 기사"인지 코드로 판별한다.
 
-import Anthropic from "@anthropic-ai/sdk";
 import { config, quotasFor, normalizeCategory } from "./config.mjs";
 import { recordUsage, estimateUsd } from "./cost.mjs";
 import { recentBlock, recentRule } from "./history.mjs";
@@ -40,10 +39,11 @@ export const topupBudget = (categories) => {
 const effortLevel = () => String(process.env.NEWS_EFFORT || "medium").trim().toLowerCase();
 // 서버 쪽 검색 루프는 10회 반복마다 pause_turn으로 멈춘다. 그대로 돌려보내 이어 가게 하는 횟수 상한.
 const MAX_CONTINUATIONS = 5;
-// 요청 하나(이어 받기 포함)를 기다리는 시간. 보통 1~2분이다. SDK의 timeout은 응답이 시작될 때까지만 재서, 받던 중에 멈추면
-// 작업 제한 시간(25분)까지 매달린다. 본 요청이 세 번 멈춰도 백업 모델로 넘길 시간이 남게 정했다.
-const MAIN_TIMEOUT_MIN = 6;
-const TOPUP_TIMEOUT_MIN = 4;
+// 요청 하나(이어 받기 포함)를 기다리는 시간. 2026-11-21~12-22 발송 32번은 본 요청과 보충을 합쳐 59~101초에 끝났다.
+// SDK의 timeout은 응답이 시작될 때까지만 재서, 받던 중에 멈추면 작업 제한 시간(25분)까지 매달린다.
+// 본 요청이 세 번 멈춰도 백업 모델로 넘길 시간이 남게 정했다.
+const MAIN_TIMEOUT_MIN = 5;
+const TOPUP_TIMEOUT_MIN = 3;
 
 // 본 요청이 받는 기사의 게시 시점 한도(시간). 보충은 여기에 24시간을 더한다. 일·월요일 아침(KST)에서 48시간을 거슬러 가면
 // 미국·유럽의 평일이 하루도 다 들어가지 않거나 하루뿐이라 하루 넓힌다. 2026-11-21~12-22에 본 요청이 모은 건수는
@@ -100,14 +100,16 @@ export function hasClaudeCredentials(env = process.env) {
     (has("ANTHROPIC_FEDERATION_RULE_ID") && has("ANTHROPIC_ORGANIZATION_ID"));
 }
 
+// SDK는 실제로 부를 때 불러온다. scripts/check.sh의 테스트가 npm 설치 없이도 돌아야 하기 때문이다 (CI와 새 클라우드 세션).
 let client = null;
-function claudeClient() {
+async function claudeClient() {
   if (client) return client;
   if (!hasClaudeCredentials()) {
     const e = new Error("Anthropic 인증 정보가 없습니다 (Secrets에 ANTHROPIC_API_KEY를 등록하세요)");
     e.status = 401;
     throw e;
   }
+  const { default: Anthropic } = await import("@anthropic-ai/sdk");
   const workspace = String(process.env.ANTHROPIC_WORKSPACE_ID || "").trim();
   const apiKey = String(process.env.ANTHROPIC_API_KEY || "").trim();
   client = new Anthropic({
@@ -304,7 +306,8 @@ async function converse(client, { model, prompt, maxUses, todayKst, responses, t
       }, { signal })
       .finalMessage()
       .catch((e) => {
-        throw signal.aborted ? new Error(`Claude 응답이 ${timeoutMin}분 안에 끝나지 않아 중단했습니다`) : e;
+        // 사용량은 응답이 끝나야 알 수 있어, 끊은 요청의 비용은 원장에 들어가지 않는다
+        throw signal.aborted ? new Error(`Claude 응답이 ${timeoutMin}분 안에 끝나지 않아 중단했습니다 (이 요청의 비용은 집계에 빠짐)`) : e;
       });
     responses.push(msg);
     conversation.push({ role: "assistant", content: msg.content });
@@ -361,7 +364,7 @@ export async function fetchClaudeItems(model, want, { todayKst, parseList, isArt
   const responses = [];
   let result;
   try {
-    await converse(client || claudeClient(), {
+    await converse(client || await claudeClient(), {
       model, prompt: buildClaudePrompt(config, want, budget, recent, freshnessHours(todayKst)),
       maxUses: budget, todayKst, responses, timeoutMin: MAIN_TIMEOUT_MIN,
     });
@@ -398,7 +401,7 @@ export async function fetchClaudeTopup(
 ) {
   const responses = [];
   try {
-    await converse(client || claudeClient(), {
+    await converse(client || await claudeClient(), {
       model,
       prompt: buildTopupPrompt(short, existing, existing.length + 1, budget, config, recent, freshnessHours(todayKst) + 24),
       maxUses: budget, todayKst, responses, timeoutMin: TOPUP_TIMEOUT_MIN,

@@ -78,7 +78,7 @@ In the repository: **Settings → Secrets and variables → Actions → "New rep
 
 > (optional) Values you can set under the **Variables** tab
 > - `MODEL` — collection model. Defaults to `claude-sonnet-5-5`. Use `claude-haiku-5-5` to cut cost, or `gemini-3.6-flash` to go back to Gemini
-> - `FALLBACK_MODEL` — backup when the primary model fails. Empty means `gemini-3.6-flash` for a Claude primary and `gemini-3.5-flash-lite` for a Gemini primary; setting it equal to `MODEL` disables the fallback
+> - `FALLBACK_MODEL` — backup when the primary model fails, or when Claude keeps returning batches suspected of being made up. Empty means `gemini-3.6-flash` for a Claude primary and `gemini-3.5-flash-lite` for a Gemini primary; setting it equal to `MODEL` disables the fallback
 > - `NEWS_EFFORT` (default `medium`), `NEWS_MAX_SEARCHES` (default 25) — Claude's effort level and its web-search cap per run (each search costs $0.01)
 > - `NEWS_TOPUP_SEARCHES` (default 24) — search cap of the top-up request that looks for more stories in categories still short after selection: 6 searches per short category, up to this total; 0 disables it
 > - `NEWS_SEARCH_TOOL` (default `web_search_20250305`) — version of Claude's web search tool
@@ -134,7 +134,7 @@ Measured on 2026-10-08 (Sonnet 5.5, three runs): all 16–18 items had an addres
 
 **Publication window** — stories from the last 24 hours come first, then up to 48 hours. On Sunday and Monday mornings (KST) those 48 hours hold almost no US or European weekday, so the limit is 72 hours. From 2026-11-21 to 12-22 the main request found 15 stories on average from Tuesday to Friday and 10 on Sundays and Mondays.
 
-**Category top-up** — how many stories one request returns varies from 6 to 20 a day, and removing repeats and duplicates leaves fewer. So **after selection**, when a category is below its quota, a short fresh request looks for more in just those categories (6 searches per category, a publication window one day longer than the main request, with every candidate so far listed to avoid duplicates), and judging and selection run once more. Previously the top-up was decided before repeats were removed and always had 10 searches however many categories were short; 10 of the 32 briefings sent from 2026-11-21 to 12-22 went out short of the total or of a category (on 12-07 five repeats were dropped, leaving 8 stories and none for XR or space). Continuing the first conversation instead re-wrote its search results to the cache and cost $1.70 a run; the fresh request cost $1.16.
+**Category top-up** — how many stories one request returns varies from 6 to 20 a day, and removing repeats and duplicates leaves fewer. So **after selection**, when a category is below its quota, a short fresh request looks for more in just those categories (6 searches per category, a publication window one day longer than the main request, with every candidate so far listed to avoid duplicates), and judging and selection run once more. If that leaves fewer stories than before, the first selection is kept. Previously the top-up was decided before repeats were removed and always had 10 searches however many categories were short; 10 of the 32 briefings sent from 2026-11-21 to 12-22 went out short of the total or of a category (on 12-07 five repeats were dropped, leaving 8 stories and none for XR or space). Continuing the first conversation instead re-wrote its search results to the cache and cost $1.70 a run; the fresh request cost $1.16.
 
 **Avoiding recent stories** — the collection requests (the Claude request and its category top-up, and the Gemini backup) include the headlines of the last seven briefings (about 70) and ask for no event already covered, while later developments ("launch imminent" → launched, talks → a signed deal) are still welcome. On 2026-11-08, 9 of 19 candidates were dropped as repeats and no spare candidate was left. It started with the last three; of the 43 repeats removed from 2026-11-21 to 12-22, 21 matched a story sent four to seven briefings earlier, so it is now seven. Jev still makes the final repeat call against 14 days of history. Log line: `[fetch-news] 최근 발송 70건(12-15·…·12-21)과 같은 사건은 빼도록 요청`.
 
@@ -157,8 +157,10 @@ went out as a normal email). Every URL in such a batch is fabricated, so almost 
 `fetch-news.mjs` therefore **tallies link resolution on every attempt**:
 
 - If fewer than `MIN_GROUNDED_LINKS` links resolve to real articles, the attempt is treated as hallucinated and **collection is retried**. The default scales with the number of stories requested: **30%, at least 3** (10 requested → 3, 20 candidates → 6). On healthy days 12–16 of 20 survive; on hallucinated days 2–3 do
+- So that a thin news day is not mistaken for a hallucinated one, a Claude batch passes below that count when **at least 80% of its items have an article address from the search results**, and the category top-up fills the rest (on the 32 sending days from 2026-11-21 to 12-22 this share was 89–100%). Fewer than 5 items still triggers a retry
 - If the primary model returns **zero search sources** (grounding chunks for Gemini, search results for Claude), web search did not run, and the attempt is retried regardless of the link count (on 2026-09-25 three fabricated URLs happened to be live and slipped past the count alone)
-- Across up to 6 attempts the result with the **most real links** wins (if all fail, it still sends, on the grounds that a weak briefing beats a missing one)
+- The best of up to 6 attempts is used (for quality reasons Claude, at about $0.9 a run, collects again at most twice): a batch not suspected of being made up, then one that did search the web, then the one with the most real links. If Claude returns only suspect batches, the backup model is tried before one of them is sent. If all fail, it still sends, on the grounds that a weak briefing beats a missing one
+- Once 15 minutes have passed since the start, it stops retrying and skips the top-up as long as there is something to send (the job is cut off at 25 minutes)
 - Each attempt logs `items / search sources / real links / search fallbacks`, and each item is tagged `⚠️검색폴백` when it fell back, so the threshold can be tuned from a few days of logs
 - **Publication dates (Gemini)**: Gemini grounding carries no publication time, and two-year-old stories once got in (the 2026-11-03 check run: the ChatGPT Search launch, Claude 3.5 Sonnet computer use and other 2024 stories). Items collected with Gemini therefore get a date from the article page's publication metadata, then the date in the address (`/2024/10/31/`), then the date the model wrote, and **items older than 72 hours are dropped**. Items with no date at all are kept. The log line `[date] 게시일 확인: 페이지 · 주소 · 모델 · 모름 → N건 제외` (dates found from page / address / model / unknown → N dropped) and the list under it show what happened; if many are dropped, the checks above trigger a retry. Claude chooses from search results that carry the publication time, so it skips this step
 
@@ -247,7 +249,7 @@ npm start
 The console prints the candidates, judgments and sent list, and the email goes out. `SKIP_EMAIL=1 npm start` runs everything without sending.
 If `.env` holds 1Password secret references (`op://…`) in place of the API keys, run it through the 1Password CLI: `op run --env-file=.env -- npm start`.
 
-After changing code, run `npm test` (= `bash scripts/check.sh`). It runs the syntax check and the tests (`test/`, `tools/drive-archive/`) in a few seconds, with no API keys. GitHub Actions runs the same checks on every PR (the `check` job), and a Claude Code cloud session has to pass them through a Stop hook before it can finish. The rules for Claude Code are in [`CLAUDE.md`](CLAUDE.md) and `.claude/settings.json`.
+After changing code, run `npm test` (= `bash scripts/check.sh`). It runs the syntax check and the tests (`test/`, `tools/drive-archive/`) in a few seconds, with no API keys. On every PR, GitHub Actions (the `check` job) runs the same checks plus one full send against fake APIs, and a Claude Code cloud session has to pass them through a Stop hook before it can finish. The rules for Claude Code are in [`CLAUDE.md`](CLAUDE.md) and `.claude/settings.json`.
 
 ---
 
@@ -490,7 +492,7 @@ Free-tier limits vary by model and date; check the Google AI Studio pricing page
 - `This API key is not scoped to a workspace` → use a key scoped to a workspace, or add `ANTHROPIC_WORKSPACE_ID` (`wrkspc_...`) under Variables
 
 **Claude 529 overloaded / 429**
-- Transient. The run retries after 20 s and 40 s and switches to the Gemini backup after the third failure. A response with a broken format, or one that does not finish within 6 minutes, counts toward the same three; a declined request (`stop_reason: refusal`) goes to the backup right away
+- Transient. The run retries after 20 s and 40 s and switches to the Gemini backup after the third failure. A response with a broken format, or one that does not finish within 5 minutes, counts toward the same three; a declined request (`stop_reason: refusal`) goes to the backup right away
 
 **A cost warning at the top of the email ("API 비용 월 환산 … 초과")**
 - The average of recent sends × 30 exceeded `COST_ALERT_USD` (default $50). Set `MODEL` to `claude-haiku-5-5` or lower `NEWS_MAX_SEARCHES`; change the threshold itself with `COST_ALERT_USD`
@@ -522,7 +524,7 @@ Free-tier limits vary by model and date; check the Google AI Studio pricing page
 **Every story is generic commentary or a non-existent announcement (e.g. "○○ 2.0 launch imminent")**
 - A batch the model made up without Google Search grounding. A log line like `실제 기사 링크 0/20` (real links 0/20) followed by
   `그라운딩 누락(환각 배치) 의심 → 재시도` (suspected hallucinated batch → retry) means the guard fired
-- If it still failed after 6 attempts and sent anyway, the log ends with a `재시도 후에도 실제 기사 링크 N개뿐` warning → re-run manually
+- If every attempt failed and it sent anyway, the log has a `재시도 후에도 실제 기사 링크 N개뿐` (only N real links) or `재시도 후에도 웹 검색 없이 쓴 결과뿐` (only answers written without web search) warning → re-run manually
 - If real news keeps triggering retries every day, lower `MIN_GROUNDED_LINKS` (see how many real links a normal day has)
 
 **The email often shows "🔎 관련 기사 검색" instead of "🔗 원문 보기"**
@@ -557,7 +559,7 @@ morning-tech-briefing/
 ├── .github/workflows/
 │   ├── daily.yml                 # hourly crons 00:23–07:23 KST, the first to start waits until 07:50 and sends (gate), optional 1Password key loading, history and cost cache, judgment report artifact
 │   ├── backtest.yml              # replays the last 90 days through the Jev judgments (manual)
-│   └── check.yml                 # runs scripts/check.sh on every PR (no secrets)
+│   └── check.yml                 # runs scripts/check.sh and the whole-pipeline test on every PR (no secrets)
 ├── briefing.config.json          # topics, categories, counts, colors (edit this to change topics)
 ├── src/
 │   ├── index.mjs                 # entry point: collect → judge → select → send → record history
@@ -578,7 +580,7 @@ morning-tech-briefing/
 │   ├── check.sh                  # checks that have to pass before a PR (shared by npm test, the Stop hook and CI)
 │   ├── extract-history.mjs       # pulls past sent headlines from Actions logs
 │   └── backtest.mjs              # replays judgments with a rolling history; writes summary and grading sheet
-├── test/                         # unit tests (schedule, collection and backup switch, selection and top-up, email format, cost)
+├── test/                         # unit tests (schedule, collection and backup switch, selection and top-up, time limits, email format, cost) + a whole-pipeline test
 ├── tools/drive-archive/          # (optional) Apps Script (Code.gs) that archives received briefings to Google Drive, with tests
 ├── CLAUDE.md                     # instructions for Claude Code (only operational facts the code doesn't show)
 ├── .claude/settings.json         # deny rules for actions that can't be undone + the Stop hook

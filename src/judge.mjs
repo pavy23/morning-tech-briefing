@@ -15,7 +15,6 @@
 //   - 날짜 비교는 모델이 약하다 → 날짜는 참고 표시일 뿐 판정 기준으로 쓰지 않는다.
 //   - 질문은 문자 그대로 읽는다 → 지시문에 "같은 사건"의 정의와 반례를 명시한다.
 
-import { TypeSafeClient, choice, noul, score } from "@typesafe-ai/sdk";
 import { config } from "./config.mjs";
 
 export function isJudgeEnabled() {
@@ -96,7 +95,7 @@ function candidateView(it) {
 export const MAX_PAIRS_PER_REQUEST = 190;
 
 // 1. 같은 날 중복: 쌍별 Noul (쌍이 많으면 여러 요청으로 나눔)
-async function judgeDuplicates(client, items) {
+async function judgeDuplicates({ client, noul }, items) {
   const candidates = items.map((it, index) => ({ index, headline: it.headline, summary: it.summary }));
   const all = [];
   for (let i = 0; i < candidates.length; i++) for (let j = i + 1; j < candidates.length; j++) all.push([i, j]);
@@ -120,7 +119,7 @@ async function judgeDuplicates(client, items) {
 }
 
 // 3+4. 독자 관련도 + 카테고리: 항목별 한 요청 (state는 후보 하나만)
-async function judgeItem(client, it) {
+async function judgeItem({ client, noul, score, choice }, it) {
   const res = await client.systemOne({
     state: { candidate: candidateView(it), reader: READER_PROFILE },
     questions: {
@@ -157,7 +156,7 @@ async function judgeItem(client, it) {
 }
 
 // 2. 전날 재탕: 항목별 한 요청 (state에 이전 헤드라인 포함)
-async function judgeRepeat(client, it, previous) {
+async function judgeRepeat({ client, noul }, it, previous) {
   if (previous.length === 0) return null;
   const res = await client.systemOne({
     state: { candidate: candidateView(it), previous_headlines: previous },
@@ -177,17 +176,20 @@ async function judgeRepeat(client, it, previous) {
 
 // 전체 실행. 실패는 호출 측에서 잡아 메일 발송에 영향이 없게 한다.
 export async function runShadowJudgments(items, previous, { fetch: fetchImpl } = {}) {
+  // SDK는 실제로 부를 때 불러온다. 이 파일의 기준 확률을 쓰는 테스트가 npm 설치 없이도 돌아야 하기 때문이다
+  const { TypeSafeClient, choice, noul, score } = await import("@typesafe-ai/sdk");
   const client = new TypeSafeClient({
     timeout: 15000,
     logLevel: "warn",
     ...(fetchImpl ? { fetch: fetchImpl } : {}),
   });
+  const jev = { client, choice, noul, score };
   const started = Date.now();
 
   const [dup, perItem, repeats] = await Promise.all([
-    judgeDuplicates(client, items),
-    Promise.all(items.map((it) => judgeItem(client, it))),
-    Promise.all(items.map((it) => judgeRepeat(client, it, previous))),
+    judgeDuplicates(jev, items),
+    Promise.all(items.map((it) => judgeItem(jev, it))),
+    Promise.all(items.map((it) => judgeRepeat(jev, it, previous))),
   ]);
 
   const usage = { requests: 0, input_tokens: 0, output_tokens: 0 };

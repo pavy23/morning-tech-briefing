@@ -31,13 +31,25 @@ const ungrounded = () => {
   r.items.forEach((it) => { it.url = null; it.sourceVerified = false; });
   return r;
 };
+// 웹 검색 없이 쓴 결과. 지어낸 주소 중 alive개는 우연히 열린다
+const guessed = (alive) => {
+  const r = ungrounded();
+  r.items.forEach((it, i) => { it.alive = i < alive; });
+  return { ...r, chunkUris: [] };
+};
 const httpError = (status) => Object.assign(new Error(`status ${status}`), { status });
 
-// steps: 부를 때마다 차례로 쓸 결과(객체) 또는 오류
-async function run(steps) {
+// steps: 부를 때마다 차례로 쓸 결과(객체) 또는 오류. minutes: 매 시도 뒤에 "시작한 지 몇 분"으로 보일 값
+async function run(steps, { minutes = [0] } = {}) {
   const models = [];
   const waits = [];
   const deps = {
+    elapsedMin: () => minutes[Math.min(models.length, minutes.length) - 1],
+    resolveLinks: async (items) => {
+      for (const it of items) it.linkStatus = it.sourceVerified ? "grounded" : it.alive ? "direct" : "fallback";
+      const count = (s) => items.filter((it) => it.linkStatus === s).length;
+      return { grounded: count("grounded"), direct: count("direct"), fallback: count("fallback"), real: items.length - count("fallback"), total: items.length };
+    },
     fetchRaw: async (model) => {
       models.push(model);
       const step = steps[Math.min(models.length, steps.length) - 1];
@@ -82,6 +94,12 @@ test("요청 거절은 바로 백업 모델로, 백업도 실패하면 기본 �
   assert.deepEqual((await run([refusal, httpError(429), good()])).models, [CLAUDE, GEMINI, CLAUDE]);
 }));
 
+test("거듭 실패해 넘긴 백업 모델도 실패하면 기본 모델로 돌아온다", quiet(async () => {
+  const { models, news } = await run([httpError(529), httpError(529), httpError(529), httpError(429), good()]);
+  assert.deepEqual(models, [CLAUDE, CLAUDE, CLAUDE, GEMINI, CLAUDE]);
+  assert.equal(news.model, CLAUDE);
+}));
+
 test("인증 오류는 바로 백업 모델로 넘긴다", quiet(async () => {
   assert.deepEqual((await run([httpError(401), good()])).models, [CLAUDE, GEMINI]);
 }));
@@ -91,12 +109,49 @@ test("오류 메시지 속 숫자를 상태 코드로 잘못 읽지 않는다", 
   assert.deepEqual((await run([odd, good()])).models, [CLAUDE, CLAUDE]);
 }));
 
-test("품질이 나쁜 결과가 이어지면 Claude로는 3번까지만 모으고 가장 나은 결과를 쓴다", quiet(async () => {
-  const better = good(8);
-  better.items.slice(4).forEach((it) => { it.url = null; it.sourceVerified = false; });
-  const { models, news } = await run([ungrounded(), better, ungrounded()]);
+test("기사가 적은 날: 대부분 검색으로 확인됐으면 다시 모으지 않고 보충에 맡긴다", quiet(async () => {
+  const { models, news } = await run([good(5), good()]);
+  assert.deepEqual(models, [CLAUDE]);
+  assert.equal(news.items.length, 5);
+  // 보충을 꺼 두었으면 채울 방법이 없으니 다시 모은다
+  process.env.NEWS_TOPUP_SEARCHES = "0";
+  try { assert.deepEqual((await run([good(5), good()])).models, [CLAUDE, CLAUDE]); } finally { process.env.NEWS_TOPUP_SEARCHES = ""; }
+}));
+
+test("너무 적은 결과가 이어지면 Claude로는 3번까지만 모으고 가장 나은 결과를 쓴다", quiet(async () => {
+  const { models, news } = await run([good(2), good(4), good(3)]);
   assert.deepEqual(models, [CLAUDE, CLAUDE, CLAUDE]);
-  assert.equal(news.stats.real, 4);
+  assert.equal(news.items.length, 4);
+}));
+
+test("환각 의심 결과만 3번이면 보내기 전에 백업 모델을 써 보고, 백업도 실패하면 가장 나은 결과를 쓴다", quiet(async () => {
+  const used = await run([guessed(3), ungrounded(), guessed(8), good()]);
+  assert.deepEqual(used.models, [CLAUDE, CLAUDE, CLAUDE, GEMINI]);
+  assert.equal(used.news.model, GEMINI);
+  const better = good(8);
+  better.items.slice(4).forEach((it) => { it.sourceVerified = false; });
+  const failed = await run([ungrounded(), better, ungrounded(), httpError(429), good()]);
+  assert.deepEqual(failed.models, [CLAUDE, CLAUDE, CLAUDE, GEMINI]);
+  assert.equal(failed.news.stats.real, 4);
+}));
+
+test("검색 없이 쓴 결과는 우연히 열리는 주소가 더 많아도 검색한 결과에 밀린다", quiet(async () => {
+  const { models, news } = await run([guessed(8), good(7)]);
+  assert.deepEqual(models, [CLAUDE, CLAUDE]);
+  assert.equal(news.stats.grounded, 7);
+}));
+
+test("시작한 지 15분이 지나면 보낼 것이 있는 한 더 모으거나 보충하지 않는다", quiet(async () => {
+  assert.deepEqual((await run([good(4), good()], { minutes: [16] })).models, [CLAUDE]);
+  assert.deepEqual((await run([httpError(529), good()], { minutes: [16] })).models, [CLAUDE, CLAUDE]); // 보낼 것이 없으면 계속한다
+  let calls = 0;
+  const topup = (minutes) => fetchTopup({
+    model: CLAUDE, short: [{ key: "XR", need: 2 }], existing: [],
+    deps: { claudeTopup: async () => { calls++; return good(2); }, elapsedMin: () => minutes },
+  });
+  assert.equal((await topup(16)).length, 0);
+  assert.equal((await topup(14)).length, 2);
+  assert.equal(calls, 1);
 }));
 
 test("fetchTopup: Gemini로 모은 날과 검색 한도 0이면 부르지 않는다", quiet(async () => {
