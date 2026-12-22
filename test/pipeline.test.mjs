@@ -62,10 +62,10 @@ function jevAnswers({ questions, state }) {
   return Object.fromEntries(Object.keys(questions).map((name) => [name, answer(name)]));
 }
 
-test("전체 흐름: 재탕을 빼고 모자란 분야를 채워 10건을 한 번 보낸다", { skip: !installed && "npm 설치가 안 된 곳" }, async () => {
+// 본 요청이 main, 보충 요청이 extra를 돌려주는 날의 src/index.mjs를 끝까지 돌린다
+async function runDay(main, extra) {
   const dir = mkdtempSync(join(tmpdir(), "briefing-test-"));
-  const calls = { main: 0, topup: 0, resend: [] };
-  let mostQuestions = 0;
+  const calls = { main: 0, topup: 0, mostQuestions: 0, mails: [] };
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
@@ -75,13 +75,13 @@ test("전체 흐름: 재탕을 빼고 모자란 분야를 채워 10건을 한 �
       if (req.url === "/api.anthropic.com") {
         const topup = data.messages[0].content.includes("찾을 분야와 건수");
         calls[topup ? "topup" : "main"]++;
-        return claudeStream(res, topup ? EXTRA : MAIN, topup ? MAIN.length + 1 : 1);
+        return claudeStream(res, topup ? extra : main, topup ? main.length + 1 : 1);
       }
       if (req.url === "/api.typesafe.ai") {
-        mostQuestions = Math.max(mostQuestions, Object.keys(data.questions).length);
+        calls.mostQuestions = Math.max(calls.mostQuestions, Object.keys(data.questions).length);
         return json({ model: "jev-mock", answers: jevAnswers(data), usage: { input_tokens: 1000, output_tokens: 0 } });
       }
-      calls.resend.push({ mail: data, key: req.headers["idempotency-key"] });
+      calls.mails.push({ mail: data, key: req.headers["idempotency-key"] });
       return json({ id: "mail-1" });
     });
   });
@@ -117,32 +117,47 @@ test("전체 흐름: 재탕을 빼고 모자란 분야를 채워 10건을 한 �
     child.stdout.on("data", (b) => { log += b; });
     child.stderr.on("data", (b) => { log += b; });
     const code = await new Promise((r) => child.on("close", r));
-    assert.equal(code, 0, log);
-
-    // 요청: 수집 1번, 보충 1번, 발송 1번. 판정은 한 요청에 쌍 질문 190개까지
-    assert.deepEqual([calls.main, calls.topup, calls.resend.length], [1, 1, 1], log);
-    assert.equal(mostQuestions, 190);
-
-    // 백테스트 도구가 실제 로그에서 읽은 발송 목록 = 메일에 실린 기사 = 이력에 남은 기사
-    const sent = parseRunLog(log);
-    assert.equal(sent.sent, true);
-    assert.deepEqual(sent.items.map((it) => it.headline), [
-      "AI 소식 7", "새 XR 1", "AI 소식 1", "AI 소식 2", "우주 소식 2", "로봇 소식 3", "로봇 소식 4", "로봇 소식 5", "새 XR 3", "새 우주 1",
-    ], log);
-    assert.ok(sent.items.every((it) => it.prod_repeat === 0.04), JSON.stringify(sent.items));
-    const [{ mail, key }] = calls.resend;
-    assert.ok(key && mail.to.includes("reader@example.com"));
-    for (const it of sent.items) assert.ok(mail.text.includes(it.headline) && mail.html.includes(it.headline), it.headline);
-    const today = JSON.parse(readFileSync(files.history, "utf8")).days.at(-1);
-    assert.deepEqual(today.items.map((it) => it.headline), sent.items.map((it) => it.headline));
-    assert.equal(sent.date, today.date);
-
-    const run = JSON.parse(readFileSync(files.costs, "utf8")).runs.at(-1);
-    assert.deepEqual([run.sent, run.unpriced.filter((m) => !m.startsWith("jev"))], [true, []]);
-    assert.deepEqual(run.entries.map((e) => e.stage), ["collect", "judge", "topup", "judge"]);
+    const read = (f) => JSON.parse(readFileSync(f, "utf8"));
+    return { code, log, calls, lastDay: read(files.history).days.at(-1), cost: read(files.costs).runs.at(-1) };
   } finally {
     server.closeAllConnections();
     server.close();
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+const options = { skip: !installed && "npm 설치가 안 된 곳" };
+
+test("전체 흐름: 재탕을 빼고 모자란 분야를 채워 10건을 한 번 보낸다", options, async () => {
+  const { code, log, calls, lastDay, cost } = await runDay(MAIN, EXTRA);
+  assert.equal(code, 0, log);
+
+  // 요청: 수집 1번, 보충 1번, 발송 1번. 판정은 한 요청에 쌍 질문 190개까지
+  assert.deepEqual([calls.main, calls.topup, calls.mails.length], [1, 1, 1], log);
+  assert.equal(calls.mostQuestions, 190);
+
+  // 백테스트 도구가 실제 로그에서 읽은 발송 목록 = 메일에 실린 기사 = 이력에 남은 기사
+  const sent = parseRunLog(log);
+  assert.equal(sent.sent, true);
+  assert.deepEqual(sent.items.map((it) => it.headline), [
+    "AI 소식 7", "새 XR 1", "AI 소식 1", "AI 소식 2", "우주 소식 2", "로봇 소식 3", "로봇 소식 4", "로봇 소식 5", "새 XR 3", "새 우주 1",
+  ], log);
+  assert.ok(sent.items.every((it) => it.prod_repeat === 0.04), JSON.stringify(sent.items));
+  const [{ mail, key }] = calls.mails;
+  assert.ok(key && mail.to.includes("reader@example.com"));
+  for (const it of sent.items) assert.ok(mail.text.includes(it.headline) && mail.html.includes(it.headline), it.headline);
+  assert.deepEqual(lastDay.items.map((it) => it.headline), sent.items.map((it) => it.headline));
+  assert.equal(sent.date, lastDay.date);
+
+  assert.deepEqual([cost.sent, cost.unpriced.filter((m) => !m.startsWith("jev"))], [true, []]);
+  assert.deepEqual(cost.entries.map((e) => e.stage), ["collect", "judge", "topup", "judge"]);
+});
+
+test("실을 기사가 한 건도 없는 날: 빈 메일을 보내거나 이력에 남기지 않고 실패로 끝낸다", options, async () => {
+  const { code, log, calls, lastDay, cost } = await runDay(MAIN.filter((s) => s.headline.startsWith("재탕")), []);
+  assert.equal(code, 1, log);
+  assert.match(log, /실을 기사가 0건/);
+  assert.deepEqual([calls.topup, calls.mails.length], [1, 0]);
+  assert.equal(lastDay.date, "2026-12-20"); // 미리 넣어 둔 날이 그대로 마지막이다
+  assert.equal(cost.sent, false);
 });

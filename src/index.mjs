@@ -251,6 +251,8 @@ async function runBriefing({ today, history, ledger, run }) {
     console.log(`  ${String(i + 1).padStart(2, "0")}. [${it.category}] ${it.headline}${LINK_TAG[it.linkStatus] ?? ""}`);
   });
   console.log("");
+  // 빈 메일이라도 보내면 이력에 "발송함"으로 남아 그날의 다음 예약 실행까지 건너뛴다. 실패로 끝내 다시 시도하게 한다
+  if (news.items.length === 0) throw new Error("실을 기사가 0건이라 메일을 보내지 않습니다");
 
   // 3. 이메일 구성. 푸터에 이번 실행까지의 API 비용(추정)과 월 환산을 싣는다.
   const preview = buildRunRecord({ date: today, trigger: process.env.GITHUB_EVENT_NAME, sent: !SKIP_EMAIL, model: news.model });

@@ -700,7 +700,7 @@ export async function fetchNews({ want = config.total, recent = [], deps = {} } 
       r.noSearch = !useFallback && r.chunkUris.length === 0 && minGrounded > 0;
       const sparseButReal = isClaudeModel(model) && topupBudget(1) > 0 && r.stats.grounded >= r.stats.total * MOSTLY_CONFIRMED;
       r.suspect = r.noSearch || (r.stats.real < minGrounded && !sparseButReal); // 환각 배치 의심
-      if (isBetter(r, best)) best = r;
+      if (r.items.length && isBetter(r, best)) best = r; // 오래된 기사를 빼고 나니 남은 것이 없는 결과는 보낼 것이 아니다
 
       const enoughItems = r.items.length >= MIN_ITEMS;
       if (enoughItems && !r.suspect) break; // 충분히 모이고 근거도 있으면 종료
@@ -725,7 +725,7 @@ export async function fetchNews({ want = config.total, recent = [], deps = {} } 
       const maxRetries = isClaudeModel(model) ? MAX_QUALITY_RETRIES.claude : MAX_QUALITY_RETRIES.other;
       if (poorResults <= maxRetries) {
         waitMs = backoffMs(attempt);
-      } else if (!useFallback && best.suspect && fallbackUsable()) {
+      } else if (!useFallback && (!best || best.suspect) && fallbackUsable()) {
         primaryPoor = true;
         console.error(`[fetch-news] ${model}: 환각 의심 결과만 ${poorResults}번 → 백업 모델 ${FALLBACK_MODEL}로 전환`);
       } else {
@@ -799,9 +799,12 @@ export async function fetchNews({ want = config.total, recent = [], deps = {} } 
 export async function fetchTopup({ model = MODEL, short, existing, recent = [], deps = {} }) {
   const { claudeTopup = fetchClaudeTopup, resolveLinks = resolveAllLinks, elapsedMin = minutesRunning } = deps;
   const budget = topupBudget(short.length);
-  if (!isClaudeModel(model) || budget <= 0) return [];
-  if (elapsedMin() >= WRAP_UP_MIN) {
-    console.log(`[fetch-news] 시작한 지 ${Math.floor(elapsedMin())}분이 지나, 보충 없이 보냅니다`);
+  const skip = !isClaudeModel(model) ? "Gemini로 모은 날"
+    : budget <= 0 ? "NEWS_TOPUP_SEARCHES=0"
+    : elapsedMin() >= WRAP_UP_MIN ? `시작한 지 ${Math.floor(elapsedMin())}분이 지남`
+    : null;
+  if (skip) {
+    console.log(`[fetch-news] 보충 없이 진행합니다 (${skip})`);
     return [];
   }
   const todayKst = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Seoul" });
@@ -810,6 +813,11 @@ export async function fetchTopup({ model = MODEL, short, existing, recent = [], 
     { short, existing, recent, budget },
     { todayKst, parseList: parseNewsList, isArticle: isLikelyArticle },
   );
+  // 본 요청의 가드와 같은 기준: 검색 결과가 하나도 없으면 웹 검색 없이 지어낸 기사다
+  if (items.length > 0 && chunkUris.length === 0 && minGroundedLinks(items.length) > 0) {
+    console.error(`[fetch-news] 보충: 검색 출처 0개 — 웹 검색 없이 쓴 ${items.length}건은 쓰지 않습니다`);
+    return [];
+  }
   await resolveLinks(items, chunkUris);
   normalizeCategories(items);
   return sortByImportance(items);

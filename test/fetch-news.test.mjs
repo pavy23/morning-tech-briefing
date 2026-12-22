@@ -141,6 +141,17 @@ test("검색 없이 쓴 결과는 우연히 열리는 주소가 더 많아도 �
   assert.equal(news.stats.grounded, 7);
 }));
 
+test("오래된 기사를 빼고 남은 것이 없는 결과는 쓰지 않는다: 앞서 모은 것을 쓰거나 더 모으고, 끝내 없으면 오류로 끝낸다", quiet(async () => {
+  const kept = await run([guessed(8), guessed(8), guessed(8), good(0)]);
+  assert.equal(kept.news.items.length, 16);
+  const later = await run([httpError(529), httpError(529), httpError(529), good(0), good()], { minutes: [5, 10, 15, 16, 17] });
+  assert.deepEqual(later.models, [CLAUDE, CLAUDE, CLAUDE, GEMINI, GEMINI]);
+  assert.equal(later.news.items.length, 16);
+  const none = await run([good(0)]);
+  assert.deepEqual(none.models, [CLAUDE, CLAUDE, CLAUDE, GEMINI, GEMINI, GEMINI]);
+  assert.match(none.error.message, /수집에 실패/);
+}));
+
 test("시작한 지 15분이 지나면 보낼 것이 있는 한 더 모으거나 보충하지 않는다", quiet(async () => {
   assert.deepEqual((await run([good(4), good()], { minutes: [16] })).models, [CLAUDE]);
   assert.deepEqual((await run([httpError(529), good()], { minutes: [16] })).models, [CLAUDE, CLAUDE]); // 보낼 것이 없으면 계속한다
@@ -165,4 +176,14 @@ test("fetchTopup: Gemini로 모은 날과 검색 한도 0이면 부르지 않는
   const items = await fetchTopup({ model: CLAUDE, ...args });
   assert.equal(calls, 1);
   assert.deepEqual(items.map((it) => [it.category, it.linkStatus]), [["AI", "grounded"], ["XR", "grounded"]]);
+}));
+
+test("fetchTopup: 웹 검색 없이 쓴 기사는 쓰지 않는다 (MIN_GROUNDED_LINKS=0으로 가드를 끄면 확인하지 않는다)", quiet(async () => {
+  const topup = () => fetchTopup({
+    model: CLAUDE, short: [{ key: "XR", need: 2 }], existing: [],
+    deps: { claudeTopup: async () => ({ ...good(2), chunkUris: [] }) },
+  });
+  assert.deepEqual(await topup(), []);
+  process.env.MIN_GROUNDED_LINKS = "0";
+  try { assert.equal((await topup()).length, 2); } finally { process.env.MIN_GROUNDED_LINKS = ""; }
 }));

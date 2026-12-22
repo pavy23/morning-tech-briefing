@@ -411,7 +411,7 @@ export async function fetchClaudeTopup(
   }
   const usage = sumUsage(responses);
   let items = [];
-  let collected = { results: new Map(), queries: [] };
+  let collected = { results: new Map(), queries: [], searchErrors: [] };
   try {
     ({ collected, items } = parseResponses(responses, { parseList, isArticle, existing }));
   } catch (e) {
@@ -419,7 +419,8 @@ export async function fetchClaudeTopup(
   }
   console.log(
     `[fetch-news] 보충: ${short.map((x) => `${x.key} ${x.need}`).join("·")}건 요청 → ${items.length}건 추가 ` +
-    `(${countByCategory(items)}) | 검색 ${usage.searches}회, ${formatUsage(usage, model, todayKst)}`
+    `(${countByCategory(items)}) | 검색 ${usage.searches}회` +
+    `${collected.searchErrors.length ? ` (실패 ${collected.searchErrors.join(",")})` : ""}, ${formatUsage(usage, model, todayKst)}`
   );
   logQueries("보충", collected.queries);
   return { items, chunkUris: [...collected.results.values()].map((r) => r.url) };
